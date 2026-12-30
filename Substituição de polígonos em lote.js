@@ -15,6 +15,7 @@ const ChangePropertyCommand = Java.type("org.openstreetmap.josm.command.ChangePr
 const DeleteCommand   = Java.type("org.openstreetmap.josm.command.DeleteCommand");
 const UIManager       = Java.type("javax.swing.UIManager");
 const JLabel          = Java.type("javax.swing.JLabel");
+const JOptionPane     = Java.type("javax.swing.JOptionPane");
 const JPanel          = Java.type("javax.swing.JPanel");
 const JRadioButton    = Java.type("javax.swing.JRadioButton");
 const ButtonGroup     = Java.type("javax.swing.ButtonGroup");
@@ -118,6 +119,28 @@ const ActiveLayerChangeListener = Java.extend(
             if (w.isNew()) novas.push(w); else antigas.push(w);
         });
         return { antigas: antigas, novas: novas };
+    }
+
+    // Fora da área baixada pode haver geometrias grudadas nestes nós que o JOSM não mostra.
+    // Uma camada sem área baixada (ex.: objetos baixados por ID) também não dá essa garantia.
+    function foraDaAreaBaixada(way) {
+        const area = dataset.getDataSourceArea();
+        return getCleanNodes(way).some(function(n) {
+            return !n.isNew() && (area === null || !area.contains(n.lon(), n.lat()));
+        });
+    }
+
+    // Retorna true se pode prosseguir
+    function confirmarAreaBaixada(antigas) {
+        const fora = antigas.filter(foraDaAreaBaixada).length;
+        if (fora === 0) return true;
+        const opcoes = Java.to(["Continuar mesmo assim", "Cancelar"], "java.lang.Object[]");
+        const texto = "<html>Geometrias com ID total ou parcialmente fora da área baixada: <b>" + fora + "</b><br><br>"
+            + "Pode haver outras geometrias grudadas nos nós delas que não aparecem no mapa<br>"
+            + "e que seriam deformadas. O mais seguro é cancelar e baixar a área antes.</html>";
+        return JOptionPane.showOptionDialog(MainApplication.getMainFrame(), texto,
+            "Fora da área baixada", JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE,
+            null, opcoes, opcoes[1]) === 0;
     }
 
     // TROCA DE GEOMETRIA
@@ -298,8 +321,10 @@ const ActiveLayerChangeListener = Java.extend(
             return true;
         });
 
-        const r = trocarGeometrias("Substituir múltiplas geometrias", pares,
-            pares.map(function(p) { return p.destino; }),
+        const antigasUsadas = pares.map(function(p) { return p.destino; });
+        if (!confirmarAreaBaixada(antigasUsadas)) return;
+
+        const r = trocarGeometrias("Substituir múltiplas geometrias", pares, antigasUsadas,
             pares.map(function(p) { return p.molde; }));
 
         const semPar = antigas.length + novas.length - 2 * pares.length;
@@ -319,6 +344,8 @@ const ActiveLayerChangeListener = Java.extend(
         }
 
         const antiga = antigas[0];
+        if (!confirmarAreaBaixada([antiga])) return;
+
         const centro = getCentroid(antiga);
         const ordenadas = novas.map(function(n) {
             return { way: n, dist: calcularDistancia(centro, getCentroid(n)) };

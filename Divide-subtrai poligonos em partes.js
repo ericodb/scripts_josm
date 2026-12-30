@@ -18,8 +18,6 @@ const ImageProvider    = Java.type("org.openstreetmap.josm.tools.ImageProvider")
 const JDialog          = Java.type("javax.swing.JDialog");
 const JPanel           = Java.type("javax.swing.JPanel");
 const JLabel           = Java.type("javax.swing.JLabel");
-const JTextField       = Java.type("javax.swing.JTextField");
-const JCheckBox        = Java.type("javax.swing.JCheckBox");
 const JButton          = Java.type("javax.swing.JButton");
 const BoxLayout        = Java.type("javax.swing.BoxLayout");
 const BorderFactory    = Java.type("javax.swing.BorderFactory");
@@ -45,30 +43,6 @@ const DoubleArray      = Java.type("double[]");
     let totalPoligonosCortados = 0;
 
     // ── MOTOR GEOMÉTRICO ──
-    function garantirSentidoHorario(poly) {
-        let area = 0;
-        for (let i = 0; i < poly.length; i++) {
-            const j = (i + 1) % poly.length;
-            area += (poly[i].lon * poly[j].lat) - (poly[j].lon * poly[i].lat);
-        }
-        if (area > 0) poly.reverse();
-        return poly;
-    }
-
-    function segIntersect(a1, a2, b1, b2) {
-        const dax = a2.lon - a1.lon, day = a2.lat - a1.lat;
-        const dbx = b2.lon - b1.lon, dby = b2.lat - b1.lat;
-        const den = dax * dby - day * dbx;
-        if (Math.abs(den) < 1e-12) return null;
-        const dx = b1.lon - a1.lon, dy = b1.lat - a1.lat;
-        const t  = (dx * dby - dy * dbx) / den;
-        const s  = (dx * day - dy * dax) / den;
-        const E = 1e-9;
-        if (t < -E || t > 1 + E || s < -E || s > 1 + E) return null;
-        const tClamped = Math.max(0, Math.min(1, t));
-        return { lat: a1.lat + tClamped * day, lon: a1.lon + tClamped * dax };
-    }
-
     // Algoritmo de Ray-Casting
     function isPointInside(pt, poly) {
         let inside = false;
@@ -82,103 +56,6 @@ const DoubleArray      = Java.type("double[]");
         return inside;
     }
 
-    function getDistanceSq(p1, p2) {
-        const dx = p1.lon - p2.lon, dy = p1.lat - p2.lat;
-        return dx * dx + dy * dy;
-    }
-
-    function computeDifference(pA_raw, pB_raw) {
-        const pA = garantirSentidoHorario(pA_raw);
-        const pB = garantirSentidoHorario(pB_raw);
-        const intersectionPoints = [];
-
-        for (let i = 0; i < pA.length; i++) {
-            const a1 = pA[i], a2 = pA[(i + 1) % pA.length];
-            for (let j = 0; j < pB.length; j++) {
-                const b1 = pB[j], b2 = pB[(j + 1) % pB.length];
-                const inter = segIntersect(a1, a2, b1, b2);
-                if (inter) {
-                    if (!intersectionPoints.some(p => getDistanceSq(p, inter) < 1e-18)) {
-                        intersectionPoints.push(inter);
-                    }
-                }
-            }
-        }
-
-        function injectIntersections(poly) {
-            const result = [];
-            for (let i = 0; i < poly.length; i++) {
-                const p1 = poly[i], p2 = poly[(i + 1) % poly.length];
-                const onSegment = [p1];
-                intersectionPoints.forEach(inter => {
-                    const d12 = Math.sqrt(getDistanceSq(p1, p2));
-                    const d1i = Math.sqrt(getDistanceSq(p1, inter));
-                    const di2 = Math.sqrt(getDistanceSq(inter, p2));
-                    if (Math.abs((d1i + di2) - d12) < 1e-8) {
-                        if (getDistanceSq(p1, inter) > 1e-18 && getDistanceSq(p2, inter) > 1e-18) {
-                            onSegment.push(inter);
-                        }
-                    }
-                });
-                onSegment.sort((x, y) => getDistanceSq(p1, x) - getDistanceSq(p1, y));
-                onSegment.forEach(pt => result.push(pt));
-            }
-            return result;
-        }
-
-        const refinedA = injectIntersections(pA);
-        const refinedB = injectIntersections(pB);
-        const validSegments = [];
-
-        for (let i = 0; i < refinedA.length; i++) {
-            const p1 = refinedA[i], p2 = refinedA[(i + 1) % refinedA.length];
-            const mid = { lat: (p1.lat + p2.lat) / 2, lon: (p1.lon + p2.lon) / 2 };
-            if (!isPointInside(mid, pB) && getDistanceSq(p1, p2) > 1e-18) {
-                validSegments.push({ from: p1, to: p2 });
-            }
-        }
-
-        for (let i = 0; i < refinedB.length; i++) {
-            const p1 = refinedB[i], p2 = refinedB[(i + 1) % refinedB.length];
-            const mid = { lat: (p1.lat + p2.lat) / 2, lon: (p1.lon + p2.lon) / 2 };
-            if (isPointInside(mid, pA) && getDistanceSq(p1, p2) > 1e-18) {
-                validSegments.push({ from: p2, to: p1 });
-            }
-        }
-
-        const loops = [];
-        const used = new Array(validSegments.length).fill(false);
-
-        for (let i = 0; i < validSegments.length; i++) {
-            if (used[i]) continue;
-            const currentLoop = [validSegments[i].from];
-            let currentPt = validSegments[i].to;
-            used[i] = true;
-            let searching = true;
-
-            while (searching) {
-                let foundNext = false;
-                let bestIdx = -1;
-                let minD = 1e-12;
-                for (let j = 0; j < validSegments.length; j++) {
-                    if (used[j]) continue;
-                    const d = getDistanceSq(validSegments[j].from, currentPt);
-                    if (d < minD) { minD = d; bestIdx = j; foundNext = true; }
-                }
-                if (foundNext) {
-                    currentLoop.push(validSegments[bestIdx].from);
-                    currentPt = validSegments[bestIdx].to;
-                    used[bestIdx] = true;
-                } else {
-                    searching = false;
-                }
-                if (getDistanceSq(currentPt, currentLoop[0]) < 1e-12) searching = false;
-            }
-            if (currentLoop.length >= 3) loops.push(currentLoop);
-        }
-        return loops;
-    }
-
     function wayToCoords(way) {
         const coords = [];
         for (let i = 0; i < way.getNodesCount() - 1; i++) {
@@ -189,60 +66,13 @@ const DoubleArray      = Java.type("double[]");
         return { coords };
     }
 
-    function executarSubtracao(tagCorte, tagAlvo, apagarOrfaosAlvo) {
-        const layer = MainApplication.getLayerManager().getEditLayer();
-        if (!layer || !layer.data) return false;
-        const ds = layer.data;
-
-        const polys = [];
-        const wi = ds.getSelectedWays().iterator();
-        while (wi.hasNext()) {
-            const w = wi.next();
-            if (w.isClosed()) polys.push(w);
-        }
-        if (polys.length < 2) return false;
-
-        const alvos = [], cortadores = [];
-        polys.forEach(function(w) {
-            if (tagCorte === "" && Object.keys(w.getKeys() || {}).length === 0) {
-                cortadores.push(w);
-            } else if (tagCorte !== "" && w.hasKey(tagCorte)) {
-                cortadores.push(w);
-            } else if (tagAlvo === "" || w.hasKey(tagAlvo)) {
-                alvos.push(w);
-            }
-        });
-
-        if (cortadores.length === 0 || alvos.length === 0) {
-            const sorted = polys.slice().sort(function(a, b) {
-                return Object.keys(a.getKeys() || {}).length - Object.keys(b.getKeys() || {}).length;
-            });
-            cortadores.length = 0; alvos.length = 0;
-            cortadores.push(sorted[0]);
-            for (let i = 1; i < sorted.length; i++) alvos.push(sorted[i]);
-        }
-
-        return aplicarSubtracao(ds, alvos, cortadores, apagarOrfaosAlvo, function (pA) {
-            let geoms = [pA];
-            cortadores.forEach(function (cut) {
-                const { coords: pB } = wayToCoords(cut);
-                const nextGeoms = [];
-                geoms.forEach(g => {
-                    computeDifference(g, pB).forEach(d => nextGeoms.push(d));
-                });
-                geoms = nextGeoms;
-            });
-            return geoms;
-        });
-    }
-
     // Aplica o corte aos alvos. calcularGeoms(coords) devolve os contornos que sobram do alvo
-    // ([] = nada sobrou, o alvo é apagado) ou null para deixar o alvo como está.
-    function aplicarSubtracao(ds, alvos, cortadores, apagarOrfaosAlvo, calcularGeoms, partesNovas) {
+    // ou null para deixar o alvo como está.
+    function aplicarSubtracao(ds, alvos, calcularGeoms) {
         const cmds = new ArrayList();
-        let parcialCortado = 0;
+        const modificados = [];
         const nodeCache = new Map();
-        
+
         // Armazena referências dos nós originais dos alvos e os novos nós gerados
         const nosAntigosAlvo = [];
         const nosNovosUtilizados = new Set();
@@ -251,6 +81,7 @@ const DoubleArray      = Java.type("double[]");
             const { coords: pA } = wayToCoords(poly);
             const currentGeoms = calcularGeoms(pA);
             if (currentGeoms === null) return;
+            modificados.push(poly);
 
             for (let ni = 0; ni < poly.getNodesCount(); ni++) {
                 const n = poly.getNode(ni);
@@ -262,12 +93,6 @@ const DoubleArray      = Java.type("double[]");
                     nodeCache.set(c.lat.toFixed(9) + ',' + c.lon.toFixed(9), c.nodeA);
                 }
             });
-
-            if (currentGeoms.length === 0) {
-                cmds.add(new DeleteCommand(ds, poly));
-                parcialCortado++;
-                return;
-            }
 
             function getOrCreateNode(v) {
                 const key = Number(v.lat).toFixed(9) + ',' + Number(v.lon).toFixed(9);
@@ -298,64 +123,25 @@ const DoubleArray      = Java.type("double[]");
                     wNew.setNodes(nodeList);
                     wNew.setKeys(poly.getKeys());
                     cmds.add(new AddCommand(ds, wNew));
-                    if (partesNovas) partesNovas.push(wNew);
                 }
             });
-            parcialCortado++;
         });
 
-        // Coleta e deleta os cortadores
-        const nosCortadores = [];
-        cortadores.forEach(function (cut) {
-            for (let ni = 0; ni < cut.getNodesCount(); ni++) {
-                const n = cut.getNode(ni);
-                if (!nosCortadores.some(x => x === n)) nosCortadores.push(n);
+        // Apaga os nós descartados. Ficam os que têm tags e os usados por outro objeto,
+        // inclusive por um alvo que não mudou.
+        nosAntigosAlvo.forEach(function (n) {
+            if (nosNovosUtilizados.has(n) || n.isTagged()) return;
+            for (const it = n.getReferrers().iterator(); it.hasNext();) {
+                const ref = it.next();
+                if (!modificados.some(m => m === ref)) return;
             }
-            cmds.add(new DeleteCommand(ds, cut));
+            cmds.add(new DeleteCommand(ds, n));
         });
 
-        // Limpeza dos nós exclusivos do cortador
-        nosCortadores.forEach(function (n) {
-            if (n.getDataSet() === null) return;
-            const refs = n.getReferrers();
-            let soCorte = true;
-            for (let ri = 0; ri < refs.size(); ri++) {
-                const ref = refs.get(ri);
-                if (!cortadores.some(c => c === ref)) { soCorte = false; break; }
-            }
-            if (soCorte) cmds.add(new DeleteCommand(ds, n));
-        });
-
-        // Verifica se o nó antigo foi descartado
-        if (apagarOrfaosAlvo) {
-            nosAntigosAlvo.forEach(function (n) {
-                if (n.getDataSet() === null) return;
-                
-                if (nosNovosUtilizados.has(n)) return;
-
-                const refs = n.getReferrers();
-                let exclusivoDoAlvoAlterado = true;
-
-                for (let ri = 0; ri < refs.size(); ri++) {
-                    const ref = refs.get(ri);
-                    if (!alvos.some(a => a === ref) && !cortadores.some(c => c === ref)) {
-                        exclusivoDoAlvoAlterado = false;
-                        break;
-                    }
-                }
-
-                if (exclusivoDoAlvoAlterado) {
-                    cmds.add(new DeleteCommand(ds, n));
-                }
-            });
-        }
-
-        if (!cmds.isEmpty() && parcialCortado > 0) {
-            UndoRedoHandler.getInstance().add(new SequenceCommand("Subtração de Polígono", cmds));
-            totalPoligonosCortados += parcialCortado;
-            return true;
-        }
-        return false;
+        if (modificados.length === 0) return false;
+        UndoRedoHandler.getInstance().add(new SequenceCommand("Subtração de Polígono", cmds));
+        totalPoligonosCortados += modificados.length;
+        return true;
     }
 
     // ── TRAÇO LIVRE ──
@@ -523,19 +309,14 @@ const DoubleArray      = Java.type("double[]");
     }
 
     // Traço (lista de {lat, lon}) → { plano, pts, linhas }, com linhas null se não formar uma área.
+    // ref são as coordenadas do polígono que dá o alinhamento (ou null).
     // Com escada = true os degraus do mouse são mantidos; senão o traço é simplificado.
-    function tracoParaCorte(traco, alvos, mPorPx, escada) {
+    function tracoParaCorte(traco, ref, mPorPx, escada) {
         if (traco.length < 2) return null;
         const base = criarPlano(traco[0], 0);
 
-        // Alinha com o alvo mais coberto pelo traço. Se ele for redondo, com o próprio traço
+        // Alinha com o polígono de referência. Se ele for redondo, com o próprio traço
         // ou, na escada, com o norte (o traço em andamento faria os degraus girarem).
-        let ref = null, maisDentro = -1;
-        alvos.forEach(function (w) {
-            const { coords } = wayToCoords(w);
-            const dentro = traco.filter(p => isPointInside(p, coords)).length;
-            if (dentro > maisDentro) { maisDentro = dentro; ref = coords; }
-        });
         let dir = ref ? direcaoDominante(ref.map(base.paraXY), true) : { forca: 0 };
         if (dir.forca < 0.35) {
             dir = escada ? { angulo: 0 }
@@ -703,82 +484,133 @@ const DoubleArray      = Java.type("double[]");
         return { geoms: geoms };
     }
 
-    function alvosSelecionados(ds) {
+    // Vias, cercas e limites fechados são linhas, não áreas a cortar
+    const TAGS_LINEARES = ["highway", "railway", "barrier", "boundary"];
+
+    function podeCortar(w) {
+        return w.isClosed() && w.isSelectable() && w.isDrawable() && !w.hasIncompleteNodes() &&
+            (w.hasTag("area", "yes") || !TAGS_LINEARES.some(k => w.hasKey(k)));
+    }
+
+    function buscarPoligonos(ds, a, b, folga) {
+        const area = new BBox(Math.min(a.lon, b.lon) - folga, Math.min(a.lat, b.lat) - folga,
+            Math.max(a.lon, b.lon) + folga, Math.max(a.lat, b.lat) + folga);
         const lista = [];
-        for (const it = ds.getSelectedWays().iterator(); it.hasNext();) {
+        for (const it = ds.searchWays(area).iterator(); it.hasNext();) {
             const w = it.next();
-            if (w.isClosed() && w.isUsable() && !w.hasIncompleteNodes()) lista.push(w);
+            if (podeCortar(w)) lista.push(w);
         }
         return lista;
     }
 
-    function subtrairTraco(traco, mPorPx, escada) {
+    function segmentosCruzam(a, b, c, d) {
+        const lado = (p, q, r) => (q.lon - p.lon) * (r.lat - p.lat) - (q.lat - p.lat) * (r.lon - p.lon);
+        return lado(a, b, c) * lado(a, b, d) <= 0 && lado(c, d, a) * lado(c, d, b) <= 0;
+    }
+
+    // Acumula, ponto a ponto, os polígonos por onde o traço passa.
+    // tocados: id → { way, coords, area, dentro (quantos pontos do traço estão dentro dele) }
+    function criarRastro(ds, primeiro) {
+        const tocados = new Map();
+        const plano = criarPlano(primeiro, 0);
+        let total = 0, anterior = primeiro;
+
+        // Antes de entrar em algum polígono, o desenho se alinha com o mais próximo do início
+        let vizinho = null, menorDist = Infinity;
+        buscarPoligonos(ds, primeiro, primeiro, 0.0003).forEach(function (w) {
+            const { coords } = wayToCoords(w);
+            const xy = coords.map(plano.paraXY);
+            xy.forEach(function (p, i) {
+                const q = xy[(i + 1) % xy.length];
+                const dx = q.x - p.x, dy = q.y - p.y, len2 = dx * dx + dy * dy;
+                const t = len2 > 0 ? Math.max(0, Math.min(1, -(p.x * dx + p.y * dy) / len2)) : 0;
+                const d = Math.hypot(p.x + t * dx, p.y + t * dy);
+                if (d < menorDist) { menorDist = d; vizinho = coords; }
+            });
+        });
+
+        const rastro = {
+            adicionar: function (p) {
+                total++;
+                buscarPoligonos(ds, anterior, p, 0).forEach(function (w) {
+                    const id = String(w.getUniqueId());
+                    let t = tocados.get(id);
+                    const coords = t ? t.coords : wayToCoords(w).coords;
+                    const dentro = isPointInside(p, coords);
+                    if (!t) {
+                        const cruza = dentro || coords.some((c, i) =>
+                            segmentosCruzam(anterior, p, c, coords[(i + 1) % coords.length]));
+                        if (!cruza) return;
+                        t = { way: w, coords: coords, dentro: 0,
+                            area: Math.abs(areaAssinada(coords.map(plano.paraXY))) };
+                        tocados.set(id, t);
+                    }
+                    if (dentro) t.dentro++;
+                });
+                anterior = p;
+            },
+            // Os que contêm o traço inteiro (um landuse em volta, por exemplo) só abririam furo
+            atingidos: function () {
+                return Array.from(tocados.values()).filter(t => t.dentro < total);
+            },
+            todos: function () {
+                return Array.from(tocados.values()).map(t => t.way);
+            },
+            // Polígono que dá o alinhamento: bem percorrido pelo traço e não grande demais
+            referencia: function () {
+                let ref = null, melhor = -1;
+                rastro.atingidos().forEach(function (t) {
+                    const nota = t.dentro / Math.sqrt(t.area + 1);
+                    if (nota > melhor) { melhor = nota; ref = t.coords; }
+                });
+                return ref || vizinho;
+            }
+        };
+        rastro.adicionar(primeiro);
+        return rastro;
+    }
+
+    function subtrairTraco(traco, rastro, mPorPx, escada) {
         const ds = MainApplication.getLayerManager().getEditDataSet();
         if (!ds) return;
-        const alvos = alvosSelecionados(ds);
+        const alvos = rastro.todos().filter(w => w.isUsable() && w.getDataSet() === ds);
         if (alvos.length === 0) {
-            avisar("Selecione o polígono antes de traçar.\nCom o traço livre ligado, basta clicar nele.");
+            avisar("O traço não passa por nenhum polígono.");
             return;
         }
-        const corte = tracoParaCorte(traco, alvos, mPorPx, escada);
+        const corte = tracoParaCorte(traco, rastro.referencia(), mPorPx, escada);
         if (!corte || !corte.linhas) {
             avisar("O traço não formou uma área.\nContorne a parte que deve sair, sem cruzar o traço.");
             return;
         }
 
-        const motivos = new Set(), pontosNovos = [], partesNovas = [];
-        const cortou = aplicarSubtracao(ds, alvos, [], chkOrfaos.isSelected(), function (coords) {
+        const motivos = new Set(), pontosNovos = [];
+        const cortou = aplicarSubtracao(ds, alvos, function (coords) {
             const r = subtrairCorte(coords, corte, mPorPx, pontosNovos);
             if (r.geoms) return r.geoms;
             motivos.add(r.motivo);
             return null;
-        }, partesNovas);
+        });
 
-        if (cortou) {
-            atualizarTitulo();
-            partesNovas.forEach(w => ds.addSelected(w)); // permite continuar cortando
-        }
-        if (motivos.has("furo")) {
+        if (cortou) atualizarTitulo();
+        if (motivos.has("tudo")) {
+            avisar("O traço cobre um polígono inteiro; esse não foi alterado.");
+        } else if (!cortou && motivos.has("furo")) {
             avisar("O traço ficou todo dentro do polígono e abriria um furo.\nComece ou termine o traço fora dele.");
-        } else if (motivos.has("tudo")) {
-            avisar("O traço cobre o polígono inteiro; ele não foi alterado.");
         } else if (!cortou) {
-            avisar("O traço não atinge o polígono selecionado.");
+            avisar("O traço não retira nada dos polígonos por onde passa.");
         }
-    }
-
-    // Seleciona o polígono pela borda ou, na falta dela, pelo interior. Shift soma à seleção.
-    function selecionarNoClique(e, mv) {
-        const ds = MainApplication.getLayerManager().getEditDataSet();
-        if (!ds) return;
-        let alvo = mv.getNearestWay(e.getPoint(), p => p.isSelectable() && p.isClosed());
-        if (!alvo) {
-            const ll = mv.getLatLon(e.getX(), e.getY());
-            const pt = { lat: ll.lat(), lon: ll.lon() };
-            let menor = Infinity;
-            for (const it = ds.searchWays(new BBox(pt.lon, pt.lat, pt.lon, pt.lat)).iterator(); it.hasNext();) {
-                const w = it.next();
-                if (!w.isClosed() || !w.isSelectable() || w.hasIncompleteNodes()) continue;
-                const { coords } = wayToCoords(w);
-                const a = Math.abs(areaAssinada(coords.map(criarPlano(pt, 0).paraXY)));
-                if (a < menor && isPointInside(pt, coords)) { menor = a; alvo = w; }
-            }
-        }
-        const somar = e.isShiftDown();
-        if (alvo && somar) ds.toggleSelected(alvo);
-        else if (alvo) ds.setSelected(alvo);
-        else if (!somar) ds.clearSelection();
     }
 
     // Modo de mapa próprio: enquanto ativo, arrastar desenha em vez de mover ou selecionar
     let modoTraco = null, modoAnterior = null, pintor = null;
-    let tracoAtual = null, corteAtual = null, inicioPx = null, ultimoPx = null, arrastou = false;
+    let tracoAtual = null, rastroAtual = null, corteAtual = null, inicioPx = null, ultimoPx = null, arrastou = false;
     let escadaEscala = 0; // metros por pixel no clique inicial da escada (0 = não está desenhando escada)
 
     function metrosPorPixel(mv) { return mv.getDist100Pixel() / 100; }
 
     function descartarTraco() {
-        tracoAtual = null; corteAtual = null; inicioPx = null; ultimoPx = null; arrastou = false;
+        tracoAtual = null; rastroAtual = null; corteAtual = null; inicioPx = null; ultimoPx = null; arrastou = false;
         escadaEscala = 0;
         const map = MainApplication.getMap();
         if (map) map.mapView.repaint();
@@ -786,7 +618,10 @@ const DoubleArray      = Java.type("double[]");
 
     function registrarPonto(e, mv) {
         const ll = mv.getLatLon(e.getX(), e.getY());
-        tracoAtual.push({ lat: ll.lat(), lon: ll.lon() });
+        const p = { lat: ll.lat(), lon: ll.lon() };
+        tracoAtual.push(p);
+        if (rastroAtual) rastroAtual.adicionar(p);
+        else rastroAtual = criarRastro(MainApplication.getLayerManager().getEditDataSet(), p);
         ultimoPx = e.getPoint();
     }
 
@@ -795,9 +630,8 @@ const DoubleArray      = Java.type("double[]");
         const mv = MainApplication.getMap().mapView;
         registrarPonto(e, mv);
         if (inicioPx.distance(e.getPoint()) > TRACO.CLIQUE_PX) arrastou = true;
-        const ds = MainApplication.getLayerManager().getEditDataSet();
-        if (arrastou && ds) {
-            corteAtual = tracoParaCorte(tracoAtual, alvosSelecionados(ds),
+        if (arrastou) {
+            corteAtual = tracoParaCorte(tracoAtual, rastroAtual.referencia(),
                 escadaEscala || metrosPorPixel(mv), escadaEscala > 0);
         }
         mv.repaint();
@@ -817,6 +651,10 @@ const DoubleArray      = Java.type("double[]");
                     return path;
                 };
                 g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                // Contorno dos polígonos que serão cortados
+                g.setColor(new Color(255, 150, 0));
+                g.setStroke(new BasicStroke(3));
+                rastroAtual.atingidos().forEach(t => g.draw(desenhar(t.coords, true)));
                 if (corteAtual && corteAtual.linhas) {
                     const forma = desenhar(linhasParaCantos(corteAtual.linhas).map(corteAtual.plano.paraGeo), true);
                     g.setColor(new Color(255, 60, 60, 80));
@@ -856,7 +694,7 @@ const DoubleArray      = Java.type("double[]");
                 btnTraco.setSelected(false);
             },
             getModeHelpText: function () {
-                return "Clique, contorne em degraus e clique para cortar, ou arraste à mão livre. Ctrl+clique troca o polígono; botão direito cancela.";
+                return "Clique, contorne em degraus e clique para cortar, ou arraste à mão livre. Botão direito cancela.";
             },
             // Duas formas de desenhar: arrastar e soltar (mão livre) ou
             // clicar, mover sem segurar e clicar de novo (escada)
@@ -870,12 +708,14 @@ const DoubleArray      = Java.type("double[]");
                 if (escadaEscala) {
                     if (!arrastou) return; // duplo clique acidental no início
                     registrarPonto(e, mv);
-                    const traco = tracoAtual, escala = escadaEscala;
+                    const traco = tracoAtual, rastro = rastroAtual, escala = escadaEscala;
                     descartarTraco();
-                    subtrairTraco(traco, escala, true);
+                    subtrairTraco(traco, rastro, escala, true);
                     return;
                 }
                 mv.requestFocus();
+                descartarTraco();
+                if (!MainApplication.getLayerManager().getEditDataSet()) return;
                 tracoAtual = [];
                 inicioPx = e.getPoint();
                 registrarPonto(e, mv);
@@ -893,18 +733,12 @@ const DoubleArray      = Java.type("double[]");
                 if (e.getButton() !== 1 || !tracoAtual || escadaEscala) return;
                 const mv = MainApplication.getMap().mapView;
                 if (arrastou) {
-                    const traco = tracoAtual;
+                    const traco = tracoAtual, rastro = rastroAtual;
                     descartarTraco();
-                    subtrairTraco(traco, metrosPorPixel(mv), false);
+                    subtrairTraco(traco, rastro, metrosPorPixel(mv), false);
                     return;
                 }
-                const ds = MainApplication.getLayerManager().getEditDataSet();
-                if (ds && !e.isShiftDown() && !e.isControlDown() && alvosSelecionados(ds).length > 0) {
-                    escadaEscala = metrosPorPixel(mv);
-                } else {
-                    descartarTraco();
-                    selecionarNoClique(e, mv);
-                }
+                escadaEscala = metrosPorPixel(mv); // clique simples: começa a escada
             }
         });
         return modo;
@@ -940,44 +774,17 @@ const DoubleArray      = Java.type("double[]");
     mainPanel.setLayout(new BoxLayout(mainPanel, BoxLayout.Y_AXIS));
     mainPanel.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
 
-    const rowCorte = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 0));
-    rowCorte.add(new JLabel("Tag do Corte:"));
-    const txtCorte = new JTextField("building", 12);
-    rowCorte.add(txtCorte);
-    mainPanel.add(rowCorte);
-    mainPanel.add(Box.createVerticalStrut(6));
-
-    const rowAlvo = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 0));
-    rowAlvo.add(new JLabel("Tag do Alvo: "));
-    const txtAlvo = new JTextField("power", 12);
-    rowAlvo.add(txtAlvo);
-    mainPanel.add(rowAlvo);
-    mainPanel.add(Box.createVerticalStrut(6));
-
-    const rowCheck = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 0));
-    const chkOrfaos = new JCheckBox("Apagar nós órfãos do alvo", true);
-    rowCheck.add(chkOrfaos);
-    mainPanel.add(rowCheck);
-    mainPanel.add(Box.createVerticalStrut(10));
-
     // Instanciação dos botões
-    const btnCortar = new JButton("Cortar", ImageProvider.getIfAvailable("apply"));
     const btnOk     = new JButton("OK", UIManager.getIcon("OptionPane.yesIcon"));
     const btnCan    = new JButton("Cancelar", UIManager.getIcon("OptionPane.noIcon"));
 
-    // Botão Cortar
-    const rowBtnCortar = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
-    rowBtnCortar.add(btnCortar);
-    mainPanel.add(rowBtnCortar);
-    mainPanel.add(Box.createVerticalStrut(6));
-
     // Botão Traço livre
     const btnTraco = new JToggleButton("Traço livre", ImageProvider.getIfAvailable("mapmode", "rope"));
-    btnTraco.setToolTipText("<html>Clique no polígono para selecioná-lo e desenhe a parte a subtrair:<br>" +
+    btnTraco.setToolTipText("<html>Desenhe a parte a subtrair. O corte vale para todos os polígonos<br>" +
+        "por onde o traço passa, destacados em laranja.<br>" +
         "• Escada: clique, mova o mouse e clique de novo para cortar<br>" +
         "• Mão livre: arraste e solte<br>" +
-        "Ctrl+clique troca o polígono, Shift+clique soma, botão direito cancela.<br>" +
-        "As tags acima não são usadas neste modo.</html>");
+        "Botão direito cancela.</html>");
     const rowBtnTraco = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
     rowBtnTraco.add(btnTraco);
     mainPanel.add(rowBtnTraco);
@@ -990,23 +797,6 @@ const DoubleArray      = Java.type("double[]");
     mainPanel.add(rowBtnControle);
 
     // Configuração dos Eventos dos Botões
-    btnCortar.addActionListener(new ActionListener({
-        actionPerformed: function() {
-            const tagC = String(txtCorte.getText()).trim();
-            const tagA = String(txtAlvo.getText()).trim();
-            const apagarOrfaos = chkOrfaos.isSelected();
-            
-            const sucesso = executarSubtracao(tagC, tagA, apagarOrfaos);
-            
-            if (!sucesso) {
-                new Notification("Nenhum polígono válido encontrado ou modificado na seleção atual.")
-                    .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
-            } else {
-                atualizarTitulo();
-            }
-        }
-    }));
-
     btnTraco.addActionListener(new ActionListener({
         actionPerformed: function() {
             if (btnTraco.isSelected()) ligarTraco(); else desligarTraco();
@@ -1084,4 +874,5 @@ const DoubleArray      = Java.type("double[]");
     dialog.setLocationRelativeTo(MainApplication.getMainFrame());
 
     dialog.setVisible(true);
+    ligarTraco(); // já abre pronto para desenhar
 })();

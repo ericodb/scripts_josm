@@ -162,14 +162,14 @@ const DoubleArray      = Java.type("double[]");
         SOBRA_MIN_M2: 0.3     // lascas menores que isso são descartadas
     };
 
-    function avisar(texto) {
+    function avisar(texto, icone) {
         // JLabel próprio: a Notification padrão corta textos de várias linhas no Windows
         const rotulo = new JLabel("<html>" + texto.replace(/ /g, "&nbsp;").replace(/\n/g, "<br>") + "</html>");
         rotulo.setBorder(BorderFactory.createEmptyBorder(0, 0, 6, 24));
         rotulo.setForeground(Color.BLACK);
         const aviso = new Notification();
         aviso.setContent(rotulo);
-        aviso.setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
+        aviso.setIcon(UIManager.getIcon("OptionPane." + (icone || "warningIcon"))).show();
     }
 
     function criarPlano(origem, angulo) {
@@ -915,11 +915,10 @@ const DoubleArray      = Java.type("double[]");
         actionPerformed: function() {
             cleanup();
             if (totalPoligonosCortados > 0) {
-                new Notification("Sessão finalizada.\nTotal de " + totalPoligonosCortados + " polígono(s) processado(s) com sucesso!")
-                    .setIcon(UIManager.getIcon("OptionPane.informationIcon")).show();
+                avisar("Sessão finalizada.\nTotal de " + totalPoligonosCortados + " polígono(s) processado(s) com sucesso!",
+                    "informationIcon");
             } else {
-                new Notification("Sessão encerrada. Nenhuma alteração foi realizada.")
-                    .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
+                avisar("Sessão encerrada. Nenhuma alteração foi realizada.");
             }
         }
     }));

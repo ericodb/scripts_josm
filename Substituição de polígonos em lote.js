@@ -14,6 +14,7 @@ const ChangeNodesCommand = Java.type("org.openstreetmap.josm.command.ChangeNodes
 const ChangePropertyCommand = Java.type("org.openstreetmap.josm.command.ChangePropertyCommand");
 const DeleteCommand   = Java.type("org.openstreetmap.josm.command.DeleteCommand");
 const UIManager       = Java.type("javax.swing.UIManager");
+const JLabel          = Java.type("javax.swing.JLabel");
 const JPanel          = Java.type("javax.swing.JPanel");
 const JRadioButton    = Java.type("javax.swing.JRadioButton");
 const ButtonGroup     = Java.type("javax.swing.ButtonGroup");
@@ -45,8 +46,16 @@ const ActiveLayerChangeListener = Java.extend(
 
     // AUXILIARES
 
-    function avisar(texto, icone) {
-        new Notification(texto).setIcon(UIManager.getIcon("OptionPane." + icone)).show();
+    // Recebe uma ou mais linhas. Usa um JLabel próprio porque o texto padrão da Notification
+    // pode quebrar linha depois de o tamanho ser calculado, cortando o final. Com espaços
+    // inseparáveis e folga à direita, cada linha fica inteira.
+    function avisar(linhas, icone) {
+        const html = linhas.map(function(l) { return l.replace(/ /g, "&nbsp;"); }).join("<br>");
+        const rotulo = new JLabel("<html>" + html + "</html>");
+        rotulo.setBorder(BorderFactory.createEmptyBorder(0, 0, 6, 24));
+        const aviso = new Notification();
+        aviso.setContent(rotulo);
+        aviso.setIcon(UIManager.getIcon("OptionPane." + icone)).show();
     }
 
     // Coleção Java → array JS (dataset.getNodes() e afins não têm .get(i))
@@ -256,14 +265,13 @@ const ActiveLayerChangeListener = Java.extend(
         });
     }
 
-    function resumo(titulo, linhas, r) {
-        let texto = "<html>" + titulo + "<br>" + linhas
-            + "Nós com ID reaproveitados: <b>" + r.reaproveitados + "</b><br>"
-            + "Nós antigos removidos: <b>" + r.antigosRemovidos + "</b>";
+    function resumo(linhas, r) {
+        linhas.push("Nós com ID reaproveitados: <b>" + r.reaproveitados + "</b>");
+        linhas.push("Nós antigos removidos: <b>" + r.antigosRemovidos + "</b>");
         if (r.soltosComDados > 0) {
-            texto += "<br>Nós soltos mantidos (têm etiqueta ou relação): <b>" + r.soltosComDados + "</b>";
+            linhas.push("Nós soltos mantidos (têm etiqueta ou relação): <b>" + r.soltosComDados + "</b>");
         }
-        avisar(texto + "</html>", "informationIcon");
+        avisar(linhas, "informationIcon");
     }
 
     // MODO 1: N-PARA-N
@@ -292,9 +300,9 @@ const ActiveLayerChangeListener = Java.extend(
             pares.map(function(p) { return p.molde; }));
 
         const semPar = antigas.length + novas.length - 2 * pares.length;
-        resumo("Modo 1 concluído.",
-            "Substituídas: <b>" + pares.length + "</b><br>"
-            + (semPar > 0 ? "Sem par (não alteradas): <b>" + semPar + "</b><br>" : ""), r);
+        const linhas = ["Modo 1 concluído.", "Substituídas: <b>" + pares.length + "</b>"];
+        if (semPar > 0) linhas.push("Sem par (não alteradas): <b>" + semPar + "</b>");
+        resumo(linhas, r);
     }
 
     // MODO 2: 1-PARA-N
@@ -302,8 +310,8 @@ const ActiveLayerChangeListener = Java.extend(
     // as demais novas viram ways independentes com nós da antiga redistribuídos
     function substituirDiferenca(antigas, novas) {
         if (antigas.length !== 1) {
-            avisar("O Modo 2 precisa de exatamente uma geometria com ID (selecionadas: "
-                + antigas.length + ").", "warningIcon");
+            avisar(["O Modo 2 precisa de exatamente uma geometria com ID.",
+                "Selecionadas: <b>" + antigas.length + "</b>"], "warningIcon");
             return;
         }
 
@@ -318,20 +326,20 @@ const ActiveLayerChangeListener = Java.extend(
             ordenadas.slice(1).map(function(n) { return { destino: n, molde: n }; }));
 
         const r = trocarGeometrias("Substituir 1-N", trocas, [antiga], [principal]);
-        resumo("Modo 2 concluído.",
-            "Ways distribuídas: <b>" + (ordenadas.length - 1) + "</b><br>", r);
+        resumo(["Modo 2 concluído.", "Ways distribuídas: <b>" + (ordenadas.length - 1) + "</b>"], r);
     }
 
     // VALIDAÇÃO (ao abrir e de novo no OK, pois o diálogo não bloqueia o mapa)
     function validarSelecao() {
         const sel = lerSelecao();
         if (sel.antigas.length === 0 || sel.novas.length === 0) {
-            avisar("Selecione geometrias com ID e novas (sem ID).", "warningIcon");
+            avisar(["Selecione geometrias com ID e novas (sem ID)."], "warningIcon");
             return null;
         }
         // Apagar uma nova que é membro de relação deixaria a relação quebrada
         if (sel.novas.some(emRelacao)) {
-            avisar("Há geometria nova que é membro de relação. Remova-a da relação antes de substituir.", "warningIcon");
+            avisar(["Há geometria nova que é membro de relação.",
+                "Remova-a da relação antes de substituir."], "warningIcon");
             return null;
         }
         return sel;

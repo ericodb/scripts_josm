@@ -20,6 +20,7 @@ const JRadioButton    = Java.type("javax.swing.JRadioButton");
 const ButtonGroup     = Java.type("javax.swing.ButtonGroup");
 const JDialog         = Java.type("javax.swing.JDialog");
 const WindowConstants = Java.type("javax.swing.WindowConstants");
+const Color           = Java.type("java.awt.Color");
 const GridLayout      = Java.type("java.awt.GridLayout");
 const BorderLayout    = Java.type("java.awt.BorderLayout");
 const FlowLayout      = Java.type("java.awt.FlowLayout");
@@ -53,6 +54,8 @@ const ActiveLayerChangeListener = Java.extend(
         const html = linhas.map(function(l) { return l.replace(/ /g, "&nbsp;"); }).join("<br>");
         const rotulo = new JLabel("<html>" + html + "</html>");
         rotulo.setBorder(BorderFactory.createEmptyBorder(0, 0, 6, 24));
+        // Preto, como nas notificações padrão do JOSM (a cor do JLabel é mais apagada)
+        rotulo.setForeground(Color.BLACK);
         const aviso = new Notification();
         aviso.setContent(rotulo);
         aviso.setIcon(UIManager.getIcon("OptionPane." + icone)).show();

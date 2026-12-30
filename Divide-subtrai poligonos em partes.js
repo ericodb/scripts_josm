@@ -25,12 +25,16 @@ const FlowLayout       = Java.type("java.awt.FlowLayout");
 const Box              = Java.type("javax.swing.Box");
 const ActionListener   = Java.extend(Java.type("java.awt.event.ActionListener"));
 const WindowAdapter    = Java.extend(Java.type("java.awt.event.WindowAdapter"));
+const JCheckBox        = Java.type("javax.swing.JCheckBox");
 const JToggleButton    = Java.type("javax.swing.JToggleButton");
 
 // Imports para o traço livre
 const MapMode          = Java.type("org.openstreetmap.josm.actions.mapmode.MapMode");
 const MapViewPaintable = Java.type("org.openstreetmap.josm.gui.layer.MapViewPaintable");
 const BBox             = Java.type("org.openstreetmap.josm.data.osm.BBox");
+const KeyEvent         = Java.type("java.awt.event.KeyEvent");
+const KeyEventDispatcher = Java.extend(Java.type("java.awt.KeyEventDispatcher"));
+const KeyboardFocusManager = Java.type("java.awt.KeyboardFocusManager");
 const Cursor           = Java.type("java.awt.Cursor");
 const Color            = Java.type("java.awt.Color");
 const BasicStroke      = Java.type("java.awt.BasicStroke");
@@ -287,8 +291,9 @@ const DoubleArray      = Java.type("double[]");
     }
 
     // Segue o mouse só com trechos horizontais e verticais: quando ele se afasta um degrau
-    // da linha atual, faz um canto ali e continua na outra direção.
-    function criarEscada(pts, degrau) {
+    // da linha atual, faz um canto ali e continua na outra direção. Se bloqueado(ponto) for
+    // informado, não faz canto com o mouse ou o próprio canto em ponto bloqueado: segue reto.
+    function criarEscada(pts, degrau, bloqueado) {
         const cantos = [pts[0]];
         let h = null; // direção do trecho atual (null = ainda indefinida)
         let ponta = null;
@@ -299,8 +304,11 @@ const DoubleArray      = Java.type("double[]");
                 if (Math.max(dx, dy) < degrau) continue;
                 h = dx >= dy;
             } else if ((h ? dy : dx) >= degrau) {
-                cantos.push(h ? { x: p.x, y: c.y } : { x: c.x, y: p.y });
-                h = !h;
+                const canto = h ? { x: p.x, y: c.y } : { x: c.x, y: p.y };
+                if (!bloqueado || (!bloqueado(p) && !bloqueado(canto))) {
+                    cantos.push(canto);
+                    h = !h;
+                }
             }
             const ult = cantos[cantos.length - 1];
             ponta = h ? { x: p.x, y: ult.y } : { x: ult.x, y: p.y };
@@ -308,11 +316,30 @@ const DoubleArray      = Java.type("double[]");
         return ponta ? cantos.concat([ponta]) : cantos;
     }
 
+    // Prolonga a ponta (vinda de "antes") em linha reta até sair dos polígonos que a contêm
+    function prolongarPonta(ponta, antes, poligonos, folga) {
+        const h = Math.abs(ponta.x - antes.x) >= Math.abs(ponta.y - antes.y);
+        const eixo = h ? "x" : "y";
+        const sentido = ponta[eixo] >= antes[eixo] ? 1 : -1;
+        const nova = { x: ponta.x, y: ponta.y };
+        for (let i = 0; i <= poligonos.length; i++) {
+            const dentro = poligonos.find(l => isPointInside({ lat: nova.y, lon: nova.x }, l.map(v => ({ lat: v.y, lon: v.x }))));
+            if (!dentro) break;
+            const saidas = dentro.map(v => v[eixo] * sentido);
+            nova[eixo] = (Math.max.apply(null, saidas) + folga) * sentido;
+        }
+        return nova;
+    }
+
     // Traço (lista de {lat, lon}) → { plano, pts, linhas }, com linhas null se não formar uma área.
-    // ref são as coordenadas do polígono que dá o alinhamento (ou null).
+    // O rastro indica o polígono que dá o alinhamento. Com reto = true não há cantos dentro
+    // dos polígonos, também no traço à mão livre.
     // Com escada = true os degraus do mouse são mantidos; senão o traço é simplificado.
-    function tracoParaCorte(traco, ref, mPorPx, escada) {
+    function tracoParaCorte(traco, rastro, mPorPx, escada, reto) {
         if (traco.length < 2) return null;
+        const ref = rastro.referencia();
+        const barreiras = reto ? rastro.barreiras() : [];
+        const naBarreira = geo => barreiras.some(c => isPointInside(geo, c));
         const base = criarPlano(traco[0], 0);
 
         // Alinha com o polígono de referência. Se ele for redondo, com o próprio traço
@@ -325,20 +352,33 @@ const DoubleArray      = Java.type("double[]");
 
         const plano = criarPlano(traco[0], dir.angulo);
         const xy = traco.map(plano.paraXY);
-        const pts = escada ? criarEscada(xy, TRACO.DEGRAU_PX * mPorPx) : simplificar(xy, TRACO.SIMPLIFICA_PX * mPorPx);
-        const ini = pts[0], fim = pts[pts.length - 1];
+        const pts = escada || reto
+            ? criarEscada(xy, TRACO.DEGRAU_PX * mPorPx, reto ? p => naBarreira(plano.paraGeo(p)) : null)
+            : simplificar(xy, TRACO.SIMPLIFICA_PX * mPorPx);
 
         // Traço aberto: fecha com um canto reto. Entre os dois cantos possíveis, prefere o que fica
         // fora do alvo e, no empate, o que retira a menor parte dele.
         const alvoXY = ref ? ref.map(plano.paraXY) : [];
-        const opcoes = [];
-        [{ x: ini.x, y: fim.y }, { x: fim.x, y: ini.y }].forEach(function (canto) {
-            const linhas = ortogonalizar(pts.concat([canto]), TRACO.LADO_MINIMO_PX * mPorPx);
-            if (!linhas) return;
-            const cantos = linhasParaCantos(linhas);
-            const dentro = ref !== null && isPointInside(plano.paraGeo(canto), ref);
-            opcoes.push({ linhas: linhas, cantos: cantos, dentro: dentro, area: Math.abs(areaAssinada(cantos)) });
-        });
+        const fechar = function (lista) {
+            const ini = lista[0], fim = lista[lista.length - 1], opcoes = [];
+            [{ x: ini.x, y: fim.y }, { x: fim.x, y: ini.y }].forEach(function (canto) {
+                const linhas = ortogonalizar(lista.concat([canto]), TRACO.LADO_MINIMO_PX * mPorPx);
+                if (!linhas) return;
+                const cantos = linhasParaCantos(linhas);
+                const geo = plano.paraGeo(canto);
+                const dentro = naBarreira(geo) || (ref !== null && isPointInside(geo, ref));
+                opcoes.push({ linhas: linhas, cantos: cantos, dentro: dentro, area: Math.abs(areaAssinada(cantos)) });
+            });
+            return opcoes;
+        };
+        let opcoes = [];
+        if (reto && pts.length > 2) {
+            // Começo ou fim dentro de um polígono também faria um canto ali: leva até a saída
+            const contornos = barreiras.map(c => c.map(plano.paraXY)), folga = 2 * mPorPx, n = pts.length;
+            opcoes = fechar([prolongarPonta(pts[0], pts[1], contornos, folga)]
+                .concat(pts.slice(1, -1), [prolongarPonta(pts[n - 1], pts[n - 2], contornos, folga)]));
+        }
+        if (opcoes.length === 0) opcoes = fechar(pts);
         const maiorArea = Math.max.apply(null, opcoes.map(o => o.area));
         const boas = opcoes.filter(o => o.area >= maiorArea / 2); // descarta sobras do fechamento
         let melhor = boas.length > 0 ? boas[0] : null;
@@ -487,6 +527,9 @@ const DoubleArray      = Java.type("double[]");
     // Vias, cercas e limites fechados são linhas, não áreas a cortar
     const TAGS_LINEARES = ["highway", "railway", "barrier", "boundary"];
 
+    // Áreas que costumam envolver outras: só seguram a linha reta se o traço não tocar mais nada
+    const TAGS_DE_FUNDO = ["landuse", "natural", "leisure", "place", "amenity", "tourism", "military", "aeroway"];
+
     function podeCortar(w) {
         return w.isClosed() && w.isSelectable() && w.isDrawable() && !w.hasIncompleteNodes() &&
             (w.hasTag("area", "yes") || !TAGS_LINEARES.some(k => w.hasKey(k)));
@@ -553,6 +596,12 @@ const DoubleArray      = Java.type("double[]");
             atingidos: function () {
                 return Array.from(tocados.values()).filter(t => t.dentro < total);
             },
+            // Polígonos em que a opção "reto" impede novos ângulos
+            barreiras: function () {
+                const ehFundo = w => !w.hasKey("building") && TAGS_DE_FUNDO.some(k => w.hasKey(k));
+                const frente = Array.from(tocados.values()).filter(t => !ehFundo(t.way));
+                return (frente.length > 0 ? frente : rastro.atingidos()).map(t => t.coords);
+            },
             todos: function () {
                 return Array.from(tocados.values()).map(t => t.way);
             },
@@ -578,7 +627,7 @@ const DoubleArray      = Java.type("double[]");
             avisar("O traço não passa por nenhum polígono.");
             return;
         }
-        const corte = tracoParaCorte(traco, rastro.referencia(), mPorPx, escada);
+        const corte = tracoParaCorte(traco, rastro, mPorPx, escada, chkReto.isSelected());
         if (!corte || !corte.linhas) {
             avisar("O traço não formou uma área.\nContorne a parte que deve sair, sem cruzar o traço.");
             return;
@@ -631,8 +680,8 @@ const DoubleArray      = Java.type("double[]");
         registrarPonto(e, mv);
         if (inicioPx.distance(e.getPoint()) > TRACO.CLIQUE_PX) arrastou = true;
         if (arrastou) {
-            corteAtual = tracoParaCorte(tracoAtual, rastroAtual.referencia(),
-                escadaEscala || metrosPorPixel(mv), escadaEscala > 0);
+            corteAtual = tracoParaCorte(tracoAtual, rastroAtual,
+                escadaEscala || metrosPorPixel(mv), escadaEscala > 0, chkReto.isSelected());
         }
         mv.repaint();
     }
@@ -665,10 +714,19 @@ const DoubleArray      = Java.type("double[]");
                 }
                 g.setColor(new Color(255, 220, 0, 200));
                 g.setStroke(new BasicStroke(1.5));
-                g.draw(desenhar(escadaEscala && corteAtual ? corteAtual.pts.map(corteAtual.plano.paraGeo) : tracoAtual, false));
+                g.draw(desenhar((escadaEscala || chkReto.isSelected()) && corteAtual ? corteAtual.pts.map(corteAtual.plano.paraGeo) : tracoAtual, false));
             }
         });
     }
+
+    // Esc cancela só o desenho em andamento; sem desenho, a tecla segue para o JOSM
+    const teclaEsc = new KeyEventDispatcher({
+        dispatchKeyEvent: function (e) {
+            if (!tracoAtual || e.getID() !== KeyEvent.KEY_PRESSED || e.getKeyCode() !== KeyEvent.VK_ESCAPE) return false;
+            descartarTraco();
+            return true;
+        }
+    });
 
     function criarModoTraco() {
         const modo = new (Java.extend(MapMode))("Traço livre", "rope",
@@ -680,10 +738,12 @@ const DoubleArray      = Java.type("double[]");
                 mv.addMouseListener(modo);
                 mv.addMouseMotionListener(modo);
                 mv.addTemporaryLayer(pintor);
+                KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(teclaEsc);
                 btnTraco.setSelected(true);
             },
             exitMode: function () {
                 Java.super(modo).exitMode();
+                KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(teclaEsc);
                 const map = MainApplication.getMap();
                 if (map) {
                     map.mapView.removeMouseListener(modo);
@@ -694,7 +754,7 @@ const DoubleArray      = Java.type("double[]");
                 btnTraco.setSelected(false);
             },
             getModeHelpText: function () {
-                return "Clique, contorne em degraus e clique para cortar, ou arraste à mão livre. Botão direito cancela.";
+                return "Clique, contorne em degraus e clique para cortar, ou arraste à mão livre. Esc ou botão direito cancela.";
             },
             // Duas formas de desenhar: arrastar e soltar (mão livre) ou
             // clicar, mover sem segurar e clicar de novo (escada)
@@ -784,10 +844,19 @@ const DoubleArray      = Java.type("double[]");
         "por onde o traço passa, destacados em laranja.<br>" +
         "• Escada: clique, mova o mouse e clique de novo para cortar<br>" +
         "• Mão livre: arraste e solte<br>" +
-        "Botão direito cancela.</html>");
+        "Esc ou botão direito cancela o desenho e permite recomeçar.</html>");
     const rowBtnTraco = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
     rowBtnTraco.add(btnTraco);
     mainPanel.add(rowBtnTraco);
+    mainPanel.add(Box.createVerticalStrut(6));
+
+    // Opção: linha reta dentro dos polígonos
+    const chkReto = new JCheckBox("Sem ângulos dentro dos polígonos");
+    chkReto.setToolTipText("<html>Enquanto o ponteiro está dentro de um polígono, o traço segue reto.<br>" +
+        "Assim um retângulo cortado continua retângulo, em vez de virar um L.</html>");
+    const rowReto = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
+    rowReto.add(chkReto);
+    mainPanel.add(rowReto);
     mainPanel.add(Box.createVerticalStrut(6));
 
     // Botões OK e Cancelar

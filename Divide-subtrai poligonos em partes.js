@@ -364,6 +364,8 @@ const DoubleArray      = Java.type("double[]");
         CLIQUE_PX: 5,         // movimento menor que isso é clique, não traço
         SIMPLIFICA_PX: 6,     // tremor da mão ignorado
         LADO_MINIMO_PX: 10,   // degraus menores que isso são eliminados
+        DEGRAU_PX: 12,        // na escada, desvio do mouse que cria um degrau (maior que LADO_MINIMO_PX)
+        PASSO_PX: 2,          // distância mínima entre pontos registrados
         ENCAIXE_PX: 8,        // distância para encaixar numa parede do alvo...
         ENCAIXE_MAX_M: 1,     // ...limitada a 1 metro
         VERTICE_M: 0.25,      // vértice do alvo a até 25 cm da linha de corte é tratado como sobre ela
@@ -498,12 +500,36 @@ const DoubleArray      = Java.type("double[]");
         return null;
     }
 
-    // Traço (lista de {lat, lon}) → { plano, linhas } ou null
-    function tracoParaCorte(traco, alvos, mPorPx) {
-        if (traco.length < 3) return null;
+    // Segue o mouse só com trechos horizontais e verticais: quando ele se afasta um degrau
+    // da linha atual, faz um canto ali e continua na outra direção.
+    function criarEscada(pts, degrau) {
+        const cantos = [pts[0]];
+        let h = null; // direção do trecho atual (null = ainda indefinida)
+        let ponta = null;
+        for (let i = 1; i < pts.length; i++) {
+            const p = pts[i], c = cantos[cantos.length - 1];
+            const dx = Math.abs(p.x - c.x), dy = Math.abs(p.y - c.y);
+            if (h === null) {
+                if (Math.max(dx, dy) < degrau) continue;
+                h = dx >= dy;
+            } else if ((h ? dy : dx) >= degrau) {
+                cantos.push(h ? { x: p.x, y: c.y } : { x: c.x, y: p.y });
+                h = !h;
+            }
+            const ult = cantos[cantos.length - 1];
+            ponta = h ? { x: p.x, y: ult.y } : { x: ult.x, y: p.y };
+        }
+        return ponta ? cantos.concat([ponta]) : cantos;
+    }
+
+    // Traço (lista de {lat, lon}) → { plano, pts, linhas }, com linhas null se não formar uma área.
+    // Com escada = true os degraus do mouse são mantidos; senão o traço é simplificado.
+    function tracoParaCorte(traco, alvos, mPorPx, escada) {
+        if (traco.length < 2) return null;
         const base = criarPlano(traco[0], 0);
 
-        // Alinha com o alvo mais coberto pelo traço; se ele for redondo, com o próprio traço
+        // Alinha com o alvo mais coberto pelo traço. Se ele for redondo, com o próprio traço
+        // ou, na escada, com o norte (o traço em andamento faria os degraus girarem).
         let ref = null, maisDentro = -1;
         alvos.forEach(function (w) {
             const { coords } = wayToCoords(w);
@@ -512,22 +538,42 @@ const DoubleArray      = Java.type("double[]");
         });
         let dir = ref ? direcaoDominante(ref.map(base.paraXY), true) : { forca: 0 };
         if (dir.forca < 0.35) {
-            dir = direcaoDominante(simplificar(traco.map(base.paraXY), TRACO.SIMPLIFICA_PX * mPorPx), false);
+            dir = escada ? { angulo: 0 }
+                : direcaoDominante(simplificar(traco.map(base.paraXY), TRACO.SIMPLIFICA_PX * mPorPx), false);
         }
 
         const plano = criarPlano(traco[0], dir.angulo);
-        const pts = simplificar(traco.map(plano.paraXY), TRACO.SIMPLIFICA_PX * mPorPx);
+        const xy = traco.map(plano.paraXY);
+        const pts = escada ? criarEscada(xy, TRACO.DEGRAU_PX * mPorPx) : simplificar(xy, TRACO.SIMPLIFICA_PX * mPorPx);
         const ini = pts[0], fim = pts[pts.length - 1];
 
-        // Traço aberto: fecha com um canto reto, escolhendo o lado que dá a maior área
-        let melhor = null, maiorArea = 0;
+        // Traço aberto: fecha com um canto reto. Entre os dois cantos possíveis, prefere o que fica
+        // fora do alvo e, no empate, o que retira a menor parte dele.
+        const alvoXY = ref ? ref.map(plano.paraXY) : [];
+        const opcoes = [];
         [{ x: ini.x, y: fim.y }, { x: fim.x, y: ini.y }].forEach(function (canto) {
             const linhas = ortogonalizar(pts.concat([canto]), TRACO.LADO_MINIMO_PX * mPorPx);
             if (!linhas) return;
-            const a = Math.abs(areaAssinada(linhasParaCantos(linhas)));
-            if (a > maiorArea) { maiorArea = a; melhor = linhas; }
+            const cantos = linhasParaCantos(linhas);
+            const dentro = ref !== null && isPointInside(plano.paraGeo(canto), ref);
+            opcoes.push({ linhas: linhas, cantos: cantos, dentro: dentro, area: Math.abs(areaAssinada(cantos)) });
         });
-        return melhor ? { plano: plano, linhas: melhor } : null;
+        const maiorArea = Math.max.apply(null, opcoes.map(o => o.area));
+        const boas = opcoes.filter(o => o.area >= maiorArea / 2); // descarta sobras do fechamento
+        let melhor = boas.length > 0 ? boas[0] : null;
+        if (boas.length === 2) {
+            if (boas[0].dentro !== boas[1].dentro) {
+                melhor = boas[0].dentro ? boas[1] : boas[0];
+            } else if (alvoXY.length > 0) {
+                const retira = boas.map(function (o) {
+                    const comum = criarArea(alvoXY);
+                    comum.intersect(criarArea(o.cantos));
+                    return lerContornos(comum).reduce((t, l) => t + Math.abs(areaAssinada(l)), 0) || Infinity;
+                });
+                melhor = retira[1] < retira[0] ? boas[1] : boas[0];
+            }
+        }
+        return { plano: plano, pts: pts, linhas: melhor ? melhor.linhas : null };
     }
 
     // Encaixa as linhas de corte nas paredes quase coincidentes do alvo, para não sobrar lasca
@@ -666,7 +712,7 @@ const DoubleArray      = Java.type("double[]");
         return lista;
     }
 
-    function subtrairTraco(traco, mPorPx) {
+    function subtrairTraco(traco, mPorPx, escada) {
         const ds = MainApplication.getLayerManager().getEditDataSet();
         if (!ds) return;
         const alvos = alvosSelecionados(ds);
@@ -674,8 +720,8 @@ const DoubleArray      = Java.type("double[]");
             avisar("Selecione o polígono antes de traçar.\nCom o traço livre ligado, basta clicar nele.");
             return;
         }
-        const corte = tracoParaCorte(traco, alvos, mPorPx);
-        if (!corte) {
+        const corte = tracoParaCorte(traco, alvos, mPorPx, escada);
+        if (!corte || !corte.linhas) {
             avisar("O traço não formou uma área.\nContorne a parte que deve sair, sem cruzar o traço.");
             return;
         }
@@ -701,7 +747,7 @@ const DoubleArray      = Java.type("double[]");
         }
     }
 
-    // Clique sem arrastar: seleciona o polígono pela borda ou, na falta dela, pelo interior
+    // Seleciona o polígono pela borda ou, na falta dela, pelo interior. Shift soma à seleção.
     function selecionarNoClique(e, mv) {
         const ds = MainApplication.getLayerManager().getEditDataSet();
         if (!ds) return;
@@ -718,7 +764,7 @@ const DoubleArray      = Java.type("double[]");
                 if (a < menor && isPointInside(pt, coords)) { menor = a; alvo = w; }
             }
         }
-        const somar = e.isShiftDown() || e.isControlDown();
+        const somar = e.isShiftDown();
         if (alvo && somar) ds.toggleSelected(alvo);
         else if (alvo) ds.setSelected(alvo);
         else if (!somar) ds.clearSelection();
@@ -726,12 +772,14 @@ const DoubleArray      = Java.type("double[]");
 
     // Modo de mapa próprio: enquanto ativo, arrastar desenha em vez de mover ou selecionar
     let modoTraco = null, modoAnterior = null, pintor = null;
-    let tracoAtual = null, corteAtual = null, inicioPx = null, arrastou = false;
+    let tracoAtual = null, corteAtual = null, inicioPx = null, ultimoPx = null, arrastou = false;
+    let escadaEscala = 0; // metros por pixel no clique inicial da escada (0 = não está desenhando escada)
 
     function metrosPorPixel(mv) { return mv.getDist100Pixel() / 100; }
 
     function descartarTraco() {
-        tracoAtual = null; corteAtual = null; inicioPx = null; arrastou = false;
+        tracoAtual = null; corteAtual = null; inicioPx = null; ultimoPx = null; arrastou = false;
+        escadaEscala = 0;
         const map = MainApplication.getMap();
         if (map) map.mapView.repaint();
     }
@@ -739,6 +787,20 @@ const DoubleArray      = Java.type("double[]");
     function registrarPonto(e, mv) {
         const ll = mv.getLatLon(e.getX(), e.getY());
         tracoAtual.push({ lat: ll.lat(), lon: ll.lon() });
+        ultimoPx = e.getPoint();
+    }
+
+    function continuarTraco(e) {
+        if (ultimoPx.distance(e.getPoint()) < TRACO.PASSO_PX) return;
+        const mv = MainApplication.getMap().mapView;
+        registrarPonto(e, mv);
+        if (inicioPx.distance(e.getPoint()) > TRACO.CLIQUE_PX) arrastou = true;
+        const ds = MainApplication.getLayerManager().getEditDataSet();
+        if (arrastou && ds) {
+            corteAtual = tracoParaCorte(tracoAtual, alvosSelecionados(ds),
+                escadaEscala || metrosPorPixel(mv), escadaEscala > 0);
+        }
+        mv.repaint();
     }
 
     function criarPintor() {
@@ -755,7 +817,7 @@ const DoubleArray      = Java.type("double[]");
                     return path;
                 };
                 g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                if (corteAtual) {
+                if (corteAtual && corteAtual.linhas) {
                     const forma = desenhar(linhasParaCantos(corteAtual.linhas).map(corteAtual.plano.paraGeo), true);
                     g.setColor(new Color(255, 60, 60, 80));
                     g.fill(forma);
@@ -765,7 +827,7 @@ const DoubleArray      = Java.type("double[]");
                 }
                 g.setColor(new Color(255, 220, 0, 200));
                 g.setStroke(new BasicStroke(1.5));
-                g.draw(desenhar(tracoAtual, false));
+                g.draw(desenhar(escadaEscala && corteAtual ? corteAtual.pts.map(corteAtual.plano.paraGeo) : tracoAtual, false));
             }
         });
     }
@@ -794,32 +856,55 @@ const DoubleArray      = Java.type("double[]");
                 btnTraco.setSelected(false);
             },
             getModeHelpText: function () {
-                return "Contorne a parte a subtrair e solte. Clique seleciona o polígono; botão direito cancela o traço.";
+                return "Clique, contorne em degraus e clique para cortar, ou arraste à mão livre. Ctrl+clique troca o polígono; botão direito cancela.";
             },
+            // Duas formas de desenhar: arrastar e soltar (mão livre) ou
+            // clicar, mover sem segurar e clicar de novo (escada)
             mousePressed: function (e) {
-                if (e.getButton() !== 1) { descartarTraco(); return; }
+                if (e.getButton() !== 1) {
+                    // Na escada, o botão direito só cancela no clique: arrastar com ele move o mapa
+                    if (!escadaEscala) descartarTraco();
+                    return;
+                }
                 const mv = MainApplication.getMap().mapView;
+                if (escadaEscala) {
+                    if (!arrastou) return; // duplo clique acidental no início
+                    registrarPonto(e, mv);
+                    const traco = tracoAtual, escala = escadaEscala;
+                    descartarTraco();
+                    subtrairTraco(traco, escala, true);
+                    return;
+                }
                 mv.requestFocus();
                 tracoAtual = [];
                 inicioPx = e.getPoint();
                 registrarPonto(e, mv);
             },
+            mouseMoved: function (e) {
+                if (escadaEscala) continuarTraco(e);
+            },
             mouseDragged: function (e) {
-                if (!tracoAtual) return;
-                const mv = MainApplication.getMap().mapView;
-                registrarPonto(e, mv);
-                if (inicioPx.distance(e.getPoint()) > TRACO.CLIQUE_PX) arrastou = true;
-                const ds = MainApplication.getLayerManager().getEditDataSet();
-                if (arrastou && ds) corteAtual = tracoParaCorte(tracoAtual, alvosSelecionados(ds), metrosPorPixel(mv));
-                mv.repaint();
+                if (tracoAtual && !escadaEscala) continuarTraco(e);
+            },
+            mouseClicked: function (e) {
+                if (e.getButton() !== 1 && escadaEscala) descartarTraco();
             },
             mouseReleased: function (e) {
-                if (e.getButton() !== 1 || !tracoAtual) return;
+                if (e.getButton() !== 1 || !tracoAtual || escadaEscala) return;
                 const mv = MainApplication.getMap().mapView;
-                const traco = tracoAtual, foiTraco = arrastou;
-                descartarTraco();
-                if (foiTraco) subtrairTraco(traco, metrosPorPixel(mv));
-                else selecionarNoClique(e, mv);
+                if (arrastou) {
+                    const traco = tracoAtual;
+                    descartarTraco();
+                    subtrairTraco(traco, metrosPorPixel(mv), false);
+                    return;
+                }
+                const ds = MainApplication.getLayerManager().getEditDataSet();
+                if (ds && !e.isShiftDown() && !e.isControlDown() && alvosSelecionados(ds).length > 0) {
+                    escadaEscala = metrosPorPixel(mv);
+                } else {
+                    descartarTraco();
+                    selecionarNoClique(e, mv);
+                }
             }
         });
         return modo;
@@ -888,8 +973,11 @@ const DoubleArray      = Java.type("double[]");
 
     // Botão Traço livre
     const btnTraco = new JToggleButton("Traço livre", ImageProvider.getIfAvailable("mapmode", "rope"));
-    btnTraco.setToolTipText("<html>Selecione o polígono e contorne com o mouse a parte a subtrair.<br>" +
-        "O traço vira ângulos retos, alinhados com o polígono.<br>As tags acima não são usadas neste modo.</html>");
+    btnTraco.setToolTipText("<html>Clique no polígono para selecioná-lo e desenhe a parte a subtrair:<br>" +
+        "• Escada: clique, mova o mouse e clique de novo para cortar<br>" +
+        "• Mão livre: arraste e solte<br>" +
+        "Ctrl+clique troca o polígono, Shift+clique soma, botão direito cancela.<br>" +
+        "As tags acima não são usadas neste modo.</html>");
     const rowBtnTraco = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
     rowBtnTraco.add(btnTraco);
     mainPanel.add(rowBtnTraco);

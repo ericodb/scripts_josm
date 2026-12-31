@@ -607,7 +607,7 @@ if (globalThis.scriptCleanup) {
     // Tamanho fixo, com folga, para a janela não mudar nem cortar o texto
     estado.setPreferredSize(new Dimension(estado.getPreferredSize().width + 24, estado.getPreferredSize().height + 2));
     [btnPrevia, btnSeparar, btnFechar].forEach(b =>
-        b.setPreferredSize(new Dimension(b.getPreferredSize().width + 10, b.getPreferredSize().height)));
+        b.setPreferredSize(new Dimension(b.getPreferredSize().width + 10, Math.max(30, b.getPreferredSize().height + 6))));
 
     let calculo = null, encerrado = false, mapView = null;
 

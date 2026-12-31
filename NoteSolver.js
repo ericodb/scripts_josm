@@ -425,13 +425,13 @@
 
         chkInject = new JCheckBox("Inserir comentário no changeset 📝", false);
         chkInject.setAlignmentX(0.0); 
-        chkInject.setFont(chkInject.getFont().deriveFont(10.0));
+        chkInject.setFont(chkInject.getFont().deriveFont(Font.PLAIN, 10.0));
         chkInject.setToolTipText("Preenche automaticamente o campo 'comment' do changeset com os IDs das notas");
         chkInject.addActionListener(function() { syncTags(); });
 
         const chkCustomComment = new JCheckBox("Inserir comentário na nota 🚩", false);
         chkCustomComment.setAlignmentX(0.0);
-        chkCustomComment.setFont(chkCustomComment.getFont().deriveFont(10.0));
+        chkCustomComment.setFont(chkCustomComment.getFont().deriveFont(Font.PLAIN, 10.0));
         chkCustomComment.setToolTipText("Abre uma caixa de texto para adicionar um prefixo personalizado ao fechar a nota");
 
         capturePanel.add(btnAdd);

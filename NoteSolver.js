@@ -80,8 +80,8 @@
                 }
                 return null;
             };
-            const notesDialog = buscarRecursivo(map, "NotesDialog");
-            return notesDialog ? buscarRecursivo(notesDialog, "JList") : null;
+            // Direto no painel de notas: funciona também quando ele está oculto
+            return buscarRecursivo(map.noteDialog, "JList");
         } catch(e) { return null; }
     };
 
@@ -96,8 +96,10 @@
     };
 
     const instalarRendererDestaque = function() {
-        notesJList = encontrarNotesJList();
-        if (!notesJList) return;
+        // O painel é recriado quando todas as camadas são removidas: usar sempre a lista atual
+        const lista = encontrarNotesJList();
+        if (!lista || (notesJList && notesJList.equals(lista))) return;
+        notesJList = lista;
         rendererOriginal = notesJList.getCellRenderer();
         const DefaultListCellRenderer = Java.extend(Java.type("javax.swing.DefaultListCellRenderer"));
         const customRenderer = new DefaultListCellRenderer({
@@ -217,9 +219,9 @@
                 if (notesJList) notesJList.repaint();
             }
             // Processa adição de camada de notas
-            if (noteLayerAdded.getAndSet(false) && !notesJList) {
-                instalarRendererDestaque();
-            }
+            if (noteLayerAdded.getAndSet(false)) instalarRendererDestaque();
+            // Camada de dados criada depois da captura também recebe as tags
+            if (dataLayerAdded.getAndSet(false) && rememberedNotes.length > 0) syncTags();
         }
     })));
     timerVerificacao.start();
@@ -309,6 +311,7 @@
     };
 
     // Mostra closed:note na janela de envio, seja qual for a camada de dados enviada
+    let comentarioInserido = null; // último comentário posto pelo script, para não apagar o do usuário
     const syncTags = function() {
         const camadas = MainApplication.getLayerManager().getLayersOfType(OsmDataLayer.class);
         const ids = rememberedNotes.map(function(n) { return n.note.getId().toString(); });
@@ -321,13 +324,19 @@
         for (let i = 0; i < camadas.size(); i++) {
             const ds = camadas.get(i).getDataSet();
             ds.addChangeSetTag("closed:note", ids.length > 0 ? juntarIds("", ids) : null);
-            if (usarComentario) ds.addChangeSetTag("comment", comentario);
+            if (usarComentario && comentario) {
+                ds.addChangeSetTag("comment", comentario);
+            } else if (comentarioInserido && String(ds.getChangeSetTags().get("comment")) === comentarioInserido) {
+                ds.addChangeSetTag("comment", null);
+            }
         }
+        comentarioInserido = usarComentario ? comentario : null;
     };
 
     // Flags thread-safe para eventos de camada — consumidas pelo timerVerificacao
     const noteLayerRemoved = new AtomicBoolean(false);
     const noteLayerAdded   = new AtomicBoolean(false);
+    const dataLayerAdded   = new AtomicBoolean(false);
 
     const layerHandler = new (Java.extend(LayerChangeListener, {
         layerRemoving: function(e) {
@@ -336,6 +345,7 @@
         },
         layerAdded: function(e) {
             if (e.getAddedLayer() instanceof NoteLayer) noteLayerAdded.set(true);
+            else if (e.getAddedLayer() instanceof OsmDataLayer) dataLayerAdded.set(true);
         },
         activeLayerChange: function(e) {}, layerOrderChanged: function(e) {}
     }))();
@@ -345,16 +355,21 @@
         if (isCleanedUp) return;
         isCleanedUp = true;
 
-        try {
-            if (timerVerificacao) timerVerificacao.stop();
-            if (notesJList && rendererOriginal) notesJList.setCellRenderer(rendererOriginal);
-            if (layerHandler) MainApplication.getLayerManager().removeLayerChangeListener(layerHandler);
-            UploadAction.unregisterUploadHook(uploadHook);
-            const mv = MainApplication.getMap() ? MainApplication.getMap().mapView : null;
-            if (currentPainter && mv) mv.removeTemporaryLayer(currentPainter);
-        } catch(err) {
-            java.lang.System.err.println("Erro Resolver_Notas: " + err);
-        }
+        // Cada passo é independente: a falha de um não impede os demais
+        [
+            function() { timerVerificacao.stop(); },
+            function() { UploadAction.unregisterUploadHook(uploadHook); },
+            function() { MainApplication.getLayerManager().removeLayerChangeListener(layerHandler); },
+            function() { if (notesJList && rendererOriginal) notesJList.setCellRenderer(rendererOriginal); },
+            // Sem o script, estas notas não serão fechadas: não deixar closed:note para o próximo envio
+            function() { rememberedNotes = []; syncTags(); },
+            function() {
+                const mv = MainApplication.getMap() ? MainApplication.getMap().mapView : null;
+                if (currentPainter && mv) mv.removeTemporaryLayer(currentPainter);
+            }
+        ].forEach(function(passo) {
+            try { passo(); } catch(err) { java.lang.System.err.println("Erro Resolver_Notas: " + err); }
+        });
 
         if (dialog) {
             try {
@@ -390,6 +405,7 @@
 
     // --- Inicialização Segura da UI ---
     SwingUtilities.invokeLater(function() {
+        if (isCleanedUp) return;
         dialog = new JDialog(MainApplication.getMainFrame(), "Resolver_Notas", false);
         dialog.setLayout(new BorderLayout(8, 8));
         dialog.setSize(new Dimension(250, 350));
@@ -405,11 +421,13 @@
         const btnAdd = new JButton("Capturar Nota Selecionada");
         btnAdd.setAlignmentX(0.0);
         btnAdd.setMaximumSize(new Dimension(Integer.MAX_VALUE, 30));
+        btnAdd.setPreferredSize(new Dimension(btnAdd.getPreferredSize().width, 30));
 
         chkInject = new JCheckBox("Inserir comentário no changeset 📝", false);
         chkInject.setAlignmentX(0.0); 
         chkInject.setFont(chkInject.getFont().deriveFont(10.0));
         chkInject.setToolTipText("Preenche automaticamente o campo 'comment' do changeset com os IDs das notas");
+        chkInject.addActionListener(function() { syncTags(); });
 
         const chkCustomComment = new JCheckBox("Inserir comentário na nota 🚩", false);
         chkCustomComment.setAlignmentX(0.0);

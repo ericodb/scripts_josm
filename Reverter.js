@@ -30,7 +30,10 @@ const SwingUtilities  = Java.type("javax.swing.SwingUtilities");
 const UploadAction           = Java.type("org.openstreetmap.josm.actions.UploadAction");
 const UploadHook             = Java.type("org.openstreetmap.josm.actions.upload.UploadHook");
 const AsyncUploadTask        = Java.type("org.openstreetmap.josm.gui.io.AsynchronousUploadPrimitivesTask");
+const UndoRedoHandler        = Java.type("org.openstreetmap.josm.data.UndoRedoHandler");
+const I18n                   = Java.type("org.openstreetmap.josm.tools.I18n");
 const Thread                 = Java.type("java.lang.Thread");
+const IdentityHashMap        = Java.type("java.util.IdentityHashMap");
 const OsmDataLayer           = Java.type("org.openstreetmap.josm.gui.layer.OsmDataLayer"); 
 const LayerChangeListener    = Java.type("org.openstreetmap.josm.gui.layer.LayerManager.LayerChangeListener"); 
  
@@ -48,26 +51,36 @@ function iniciarScript() {
     } 
  
     let listaGrupos = []; 
-    let lastLayer           = layer; 
     let janelaReverterAberta = false; 
     let idsCandidatos        = ""; 
     let ultimoReverterWin    = null;
     let temConflito          = false;  
  
     let pendingUpload        = null;   // envio confirmado na janela e ainda não concluído
+    let esperas              = [];     // reversões confirmadas na janela do plugin, à espera do comando no mapa
+    let comandosVistos       = new IdentityHashMap();
+    let unioes               = [];     // camadas unidas a outra, à espera do fim da união
+    const tagsPostas         = [];     // o que o script escreveu em cada camada
  
-    // Função para limpar o estado da sessão/camada 
-    const limparEstadoCompleto = function() { 
-        listaGrupos          = []; 
-        pendingUpload        = null;
-        idsCandidatos        = ""; 
-        janelaReverterAberta = false; 
-        temConflito          = false; 
-        txtNovoUpload.setText(""); 
-        lastLayer = MainApplication.getLayerManager().getEditLayer(); 
-        updateUI(); 
-        syncTags(); 
-    }; 
+    const mesmoDs = function(a, b) { return !!a && !!b && a.equals(b); };
+    const chaveIds = function(ids) { return ids.slice().sort().join(";"); };
+
+    const avisar = function(texto, icone) {
+        new Notification(texto).setIcon(UIManager.getIcon("OptionPane." + icone + "Icon")).show();
+    };
+
+    const camadasDeDados = function() {
+        const lista = [];
+        const it = MainApplication.getLayerManager().getLayersOfType(OsmDataLayer.class).iterator();
+        while (it.hasNext()) lista.push(it.next());
+        return lista;
+    };
+
+    // Nome da camada do grupo, pronto para HTML
+    const nomeCamada = function(ds) {
+        const camada = camadasDeDados().find(c => mesmoDs(c.getDataSet(), ds));
+        return camada ? String(camada.getName()).replace(/&/g, "&amp;").replace(/</g, "&lt;") : "fechada";
+    };
  
 	// Formata grupo para exibição: 3 IDs por linha 
     function formatarGrupo(ids) { 
@@ -78,37 +91,68 @@ function iniciarScript() {
         return linhas.join("<br>"); 
     } 
  
-	// IDs únicos dos grupos cuja reversão ainda não foi enviada
-    function todosIds() { 
+	// IDs únicos dos grupos da camada cuja reversão ainda não foi enviada
+    function idsPendentes(ds) {
         const set = new Set(); 
-        listaGrupos.filter(grupo => !grupo.enviadoEm).forEach(grupo => grupo.ids.forEach(id => set.add(id)));
+        listaGrupos.filter(grupo => !grupo.enviadoEm && mesmoDs(grupo.ds, ds))
+            .forEach(grupo => grupo.ids.forEach(id => set.add(id)));
         return Array.from(set); 
     } 
  
-	// Sync das tags do changeset									 
+    // Escreve (ou retira, com texto null) uma tag do changeset na camada.
+    // Só mexe se o texto atual ainda for o do script; um texto de outra origem é devolvido na retirada.
+    const definirTag = function(registro, chave, texto) {
+        const posta = registro[chave];
+        if ((posta ? posta.texto : null) === texto) return;
+        const valor = registro.ds.getChangeSetTags().get(chave);
+        const atual = valor === null || valor === undefined ? null : String(valor);
+        const ehDoScript = !!posta && atual === posta.texto;
+        if (texto !== null) {
+            registro[chave] = { texto: texto, anterior: ehDoScript ? posta.anterior : atual };
+            registro.ds.addChangeSetTag(chave, texto);
+        } else {
+            registro[chave] = null;
+            if (ehDoScript) registro.ds.addChangeSetTag(chave, posta.anterior);
+        }
+    };
+ 
+    const retirarTags = function() {
+        tagsPostas.forEach(registro => {
+            definirTag(registro, "revert:id", null);
+            definirTag(registro, "comment", null);
+        });
+        tagsPostas.length = 0;
+    };
+ 
+	// Sync das tags do changeset em cada camada com reversão
     const syncTags = function() { 
-        const ds = MainApplication.getLayerManager().getEditDataSet(); 
-        if (!ds) return; 
-        const ids = todosIds(); 
-        // Usa só os IDs que cabem na tag; acima do limite o JOSM recusa o envio
-        if (chkInjectId.isSelected() && ids.length > 0) {
-            let texto = ids[0];
-            for (let i = 1; i < ids.length && texto.length + 1 + ids[i].length <= MAX_TAG; i++) texto += ";" + ids[i];
-            ds.addChangeSetTag("revert:id", texto);
-        } else { 
-            ds.addChangeSetTag("revert:id", null); 
-        } 
-        if (chkInjectComment.isSelected() && ids.length > 0) {
-            const comentario = "Revertendo changeset " + ids.join(", ");
-            ds.addChangeSetTag("comment", comentario.length <= MAX_TAG ? comentario : "Revertendo " + ids.length + " changesets");
-        } else { 
-            ds.addChangeSetTag("comment", null); 
-        } 
+        listaGrupos.forEach(grupo => {
+            if (grupo.ds && !tagsPostas.some(registro => mesmoDs(registro.ds, grupo.ds))) {
+                tagsPostas.push({ ds: grupo.ds, "revert:id": null, "comment": null });
+            }
+        });
+        tagsPostas.forEach(registro => {
+            const ids = idsPendentes(registro.ds);
+            let textoIds = null;
+            let comentario = null;
+            // Usa só os IDs que cabem na tag; acima do limite o JOSM recusa o envio
+            if (chkInjectId.isSelected() && ids.length > 0) {
+                textoIds = ids[0];
+                for (let i = 1; i < ids.length && textoIds.length + 1 + ids[i].length <= MAX_TAG; i++) textoIds += ";" + ids[i];
+            }
+            if (chkInjectComment.isSelected() && ids.length > 0) {
+                comentario = "Revertendo changeset " + ids.join(", ");
+                if (comentario.length > MAX_TAG) comentario = "Revertendo " + ids.length + " changesets";
+            }
+            definirTag(registro, "revert:id", textoIds);
+            definirTag(registro, "comment", comentario);
+        });
     }; 
  
 	// Atualiza lista visual							   
     const updateUI = function() { 
         listPanel.removeAll(); 
+        if (listaGrupos.length === 0) temConflito = false;
          
         if (temConflito) { 
             listBorder = BorderFactory.createTitledBorder(null, "⚠ Conflito detetado! Resolva no mapa", 0, 0, null, new Color(200, 0, 0)); 
@@ -139,11 +183,14 @@ function iniciarScript() {
             btnX.setToolTipText("Remover este grupo (" + grupo.ids.length + " ID(s))"); 
             btnX.addActionListener(new (Java.extend(ActionListener, { actionPerformed: function() { 
                 listaGrupos.splice(index, 1); 
+                esperas = esperas.filter(espera => espera.grupo !== grupo);
                 updateUI(); 
                 syncTags(); 
             }}))()); 
  
             const lbl = new JLabel("<html>" + formatarGrupo(grupo.ids)
+                + (grupo.ds ? "<br>Camada: " + nomeCamada(grupo.ds)
+                    : "<br><i>" + (grupo.unindo ? "unindo camadas..." : "camada não identificada: não será comentado") + "</i>")
                 + (grupo.enviadoEm ? "<br><i>falta comentar (" + grupo.enviadoEm + ")</i>" : "") + "</html>");
             lbl.setFont(lbl.getFont().deriveFont(Font.PLAIN, 11.0)); 
  
@@ -197,6 +244,7 @@ function iniciarScript() {
  
 	// Envio de comentários nos IDs que estavam na lista quando o envio foi confirmado
     const dispararComentarios = function(novoUploadId, gruposDoEnvio) {
+        gruposDoEnvio.forEach(grupo => { grupo.comentando = false; });
         const grupos = gruposDoEnvio.filter(grupo => listaGrupos.indexOf(grupo) >= 0);
         if (grupos.length === 0 || !novoUploadId) return;
         // Se um comentário falhar, a próxima tentativa ainda cita o changeset certo
@@ -332,15 +380,20 @@ function iniciarScript() {
                 // Já há um envio em andamento: o JOSM vai recusar este
                 if (AsyncUploadTask.getCurrentAsynchronousUploadTask().isPresent()) return true;
                 pendingUpload = null;
-                if (listaGrupos.length === 0) return true;
  
+                verificarComandos();
                 const objetos = [];
                 const it = apiData.getPrimitives().iterator();
                 while (it.hasNext()) {
                     const p = it.next();
                     objetos.push({ p: p, versao: p.getVersion(), changeset: p.getChangesetId() });
                 } 
-                const envio = { grupos: listaGrupos.slice(), objetos: objetos, fim: null };
+                if (objetos.length === 0) return true;
+                // Só os grupos revertidos nesta camada
+                const ds = objetos[0].p.getDataSet();
+                const grupos = listaGrupos.filter(grupo => mesmoDs(grupo.ds, ds));
+                if (grupos.length === 0) return true;
+                const envio = { grupos: grupos, objetos: objetos, fim: null };
                 pendingUpload = envio;
                 // O JOSM enfileira o envio após este gancho. Uma tarefa Java vazia logo atrás dele,
                 // na mesma fila, indica o fim sem executar JavaScript em outra thread.
@@ -372,18 +425,168 @@ function iniciarScript() {
         return id;
     };
  
-    // Listener de camadas para limpar imediatamente ao remover a camada 
+    // Se o envio acompanhado terminou, comenta nos changesets revertidos por ele
+    const verificarEnvio = function() {
+        if (!pendingUpload || !pendingUpload.fim || !pendingUpload.fim.isDone()) return;
+        const envio = pendingUpload;
+        pendingUpload = null;
+        const id = changesetDoEnvio(envio);
+        if (id > 0) {
+            envio.grupos.forEach(grupo => { grupo.comentando = true; });
+            txtNovoUpload.setText(String(id));
+            avisar("Upload detectado: " + id + ". Enviando comentários...", "information");
+            // Usa o poller dinâmico do PleaseWaitDialog 
+            aguardarFimUploadEDisparar(id, envio.grupos);
+        }
+    };
+ 
+    // --- Camada de cada reversão ---
+    // O plugin executa a reversão depois que a janela dele fecha, na camada atual ou em uma nova.
+    // Ao terminar, põe um RevertChangesetCommand na pilha de desfazer; a camada do comando é a da reversão.
+    const ehComandoReverter = function(cmd) { return String(cmd.getClass().getSimpleName()) === "RevertChangesetCommand"; };
+ 
+    // Descrições do comando e, se ele reúne várias reversões, de cada uma delas
+    const textoDoComando = function(cmd) {
+        let texto = String(cmd.getDescriptionText());
+        const filhos = cmd.getChildren();
+        if (filhos) {
+            const it = filhos.iterator();
+            while (it.hasNext()) {
+                const filho = it.next();
+                if (ehComandoReverter(filho)) texto += " | " + textoDoComando(filho);
+            }
+        }
+        return texto;
+    };
+ 
+    const vincularComando = function(cmd) {
+        const ds = cmd.getAffectedDataSet();
+        if (!ds) return;
+        // IDs citados no comando, sem separador de milhar
+        const numeros = textoDoComando(cmd).replace(/(\d)[.,\s](?=\d{3}(?!\d))/g, "$1").match(/\d+/g) || [];
+        let pos = esperas.findIndex(espera => numeros.length > 0 && numeros.every(n => espera.ids.indexOf(n) >= 0));
+        if (pos < 0 && numeros.length === 0 && esperas.length === 1) pos = 0;
+        if (pos < 0) return;
+ 
+        const espera = esperas.splice(pos, 1)[0];
+        const grupo = espera.grupo;
+        if (listaGrupos.indexOf(grupo) >= 0 && !grupo.ds && !grupo.unindo) {
+            grupo.ds = ds;
+        } else if (!listaGrupos.some(g => !g.enviadoEm && mesmoDs(g.ds, ds) && chaveIds(g.ids) === chaveIds(espera.ids))) {
+            // Mesmos IDs revertidos de novo, em outra camada
+            listaGrupos.push({ ids: espera.ids, parcial: false, textoExtra: "", ds: ds });
+        }
+        updateUI();
+        syncTags();
+    };
+ 
+    const verificarComandos = function() {
+        const atuais = new IdentityHashMap();
+        const novos = [];
+        const handler = UndoRedoHandler.getInstance();
+        [handler.getUndoCommands(), handler.getRedoCommands()].forEach(function(lista) {
+            const it = lista.iterator();
+            while (it.hasNext()) {
+                const cmd = it.next();
+                if (!ehComandoReverter(cmd)) continue;
+                atuais.put(cmd, true);
+                if (!comandosVistos.containsKey(cmd)) novos.push(cmd);
+            }
+        });
+        comandosVistos = atuais;
+        novos.forEach(vincularComando);
+    };
+ 
+    // A união de camadas do JOSM roda em outra thread, que fica parada enquanto a camada de origem é removida
+    const estaUnindoCamadas = function() {
+        const pilhas = Thread.getAllStackTraces().values().iterator();
+        while (pilhas.hasNext()) {
+            const pilha = pilhas.next();
+            for (let i = 0; i < pilha.length; i++) {
+                if (String(pilha[i].getClassName()).startsWith("org.openstreetmap.josm.actions.MergeLayerAction")) return true;
+            }
+        }
+        return false;
+    };
+ 
+    // Objetos alterados que já existem no servidor: servem para reconhecer a camada de destino da união
+    const idsAlterados = function(ds) {
+        const ids = [];
+        const it = ds.allModifiedPrimitives().iterator();
+        while (it.hasNext()) {
+            const p = it.next();
+            if (!p.isNew()) ids.push(p.getPrimitiveId());
+        }
+        return ids;
+    };
+ 
+    const verificarUnioes = function() {
+        if (!unioes.some(uniao => uniao.fim.isDone())) return;
+        const prontas = unioes.filter(uniao => uniao.fim.isDone());
+        unioes = unioes.filter(uniao => prontas.indexOf(uniao) < 0);
+        prontas.forEach(function(uniao) {
+            const grupos = uniao.grupos.filter(grupo => listaGrupos.indexOf(grupo) >= 0);
+            if (grupos.length === 0) return;
+            const contem = ds => uniao.objetos.every(id => ds.getPrimitiveById(id) !== null);
+            // O JOSM ativa a camada de destino ao terminar. Se o usuário já trocou de camada, procura pelo conteúdo.
+            const candidatas = camadasDeDados().map(c => c.getDataSet()).filter(contem);
+            const ativa = MainApplication.getLayerManager().getEditDataSet();
+            let destino = null;
+            if (uniao.objetos.length > 0 || candidatas.length === 1) {
+                destino = candidatas.find(ds => mesmoDs(ds, ativa)) || (candidatas.length === 1 ? candidatas[0] : null);
+            }
+            const ids = grupos.map(grupo => grupo.ids.join(";")).join("; ");
+            grupos.forEach(grupo => { grupo.ds = destino; grupo.unindo = false; });
+            if (destino) {
+                avisar("Camadas unidas: a reversão de " + ids + " passou para a camada \"" + nomeCamada(destino) + "\".", "information");
+            } else {
+                avisar("Camadas unidas, mas não foi possível identificar a camada de destino. A reversão de " + ids + " não será comentada.", "warning");
+            }
+        });
+        updateUI();
+        syncTags();
+    };
+ 
+    // Ao remover uma camada, mexe só nos grupos dela
     const layerHandler = new (Java.extend(LayerChangeListener, { 
         layerRemoving: function(e) { 
-            if (e.getRemovedLayer() instanceof OsmDataLayer) { 
-                SwingUtilities.invokeLater(function() { 
-                    limparEstadoCompleto(); 
-                }); 
-            } 
+            try {
+                if (!(e.getRemovedLayer() instanceof OsmDataLayer)) return;
+                const ds = e.getRemovedLayer().getDataSet();
+                verificarEnvio();     // um envio recém-concluído ainda precisa ser comentado
+                verificarComandos();  // e uma reversão recém-concluída, vinculada
+                const grupos = listaGrupos.filter(grupo => mesmoDs(grupo.ds, ds) && !grupo.comentando);
+                if (grupos.length === 0) return;
+                if (estaUnindoCamadas()) {
+                    grupos.forEach(grupo => { grupo.ds = null; grupo.unindo = true; });
+                    // Tarefa Java vazia na fila do JOSM: termina logo depois da união
+                    unioes.push({ grupos: grupos, objetos: idsAlterados(ds), fim: MainApplication.worker.submit(new Thread()) });
+                } else {
+                    listaGrupos = listaGrupos.filter(grupo => grupos.indexOf(grupo) < 0);
+                    avisar("Camada fechada: a reversão de " + grupos.map(grupo => grupo.ids.join(";")).join("; ") + " saiu da lista.", "information");
+                }
+                // A lista de camadas só fica pronta depois deste evento
+                SwingUtilities.invokeLater(function() { if (!isCleanedUp) { updateUI(); syncTags(); } });
+            } catch (erro) {
+                println("Erro Reverter ao remover camada: " + erro);
+            }
         }, 
         layerAdded: function(e) {}, 
         layerOrderChanged: function(e) {} 
     }))(); 
+ 
+    // Lê os IDs digitados na janela do plugin
+    const extrairId = function(comp) { 
+        try { 
+            if (comp.getClass().getSimpleName() === "ChangesetIdsTextField") { 
+                idsCandidatos = String(comp.getText()).trim(); 
+            } 
+            if (comp.getComponents) { 
+                const children = comp.getComponents(); 
+                for (let j = 0; j < children.length; j++) extrairId(children[j]); 
+            } 
+        } catch(e) {} 
+    };
  
 	// Monitoramento de janelas 
     const monitorarJanelas = function() { 
@@ -398,10 +601,10 @@ function iniciarScript() {
             const winClass = win.getClass().getSimpleName(); 
              
 			// Deteta o diálogo de conflito gerado pelo JOSM (HTTP 409)															 
-            if (winClass.match(/JOptionPane|HelpAwareOptionPane/i)) { 
+            if (winClass === "JDialog") { 
                 try { 
                     const title = String(win.getTitle() || ""); 
-                    if (title.match(/Conflict|Conflito/i)) { 
+                    if (title === String(I18n.tr("Conflicts detected"))) { 
                         conflitoVisivelNesteTick = true; 
                     } 
                 } catch(e) {} 
@@ -417,17 +620,6 @@ function iniciarScript() {
             if (winClass === "ChangesetIdQuery") { 
                 reverterVisivelNesteTick = true; 
                 ultimoReverterWin = win;
-                const extrairId = function(comp) { 
-                    try { 
-                        if (comp.getClass().getSimpleName() === "ChangesetIdsTextField") { 
-                            idsCandidatos = String(comp.getText()).trim(); 
-                        } 
-                        if (comp.getComponents) { 
-                            const children = comp.getComponents(); 
-                            for (let j = 0; j < children.length; j++) extrairId(children[j]); 
-                        } 
-                    } catch(e) {} 
-                }; 
                 extrairId(win); 
                 continue; 
             } 
@@ -445,8 +637,6 @@ function iniciarScript() {
             SwingUtilities.invokeLater(function() {  
                 updateUI();  
                 syncTags(); 
-                new Notification("Conflito ultrapassado. Tags de reestruturação re-aplicadas.") 
-                    .setIcon(UIManager.getIcon("OptionPane.informationIcon")).show(); 
             }); 
         } 
  
@@ -462,6 +652,7 @@ function iniciarScript() {
                         foiConfirmado = (ultimoReverterWin.getValue() === 1);
                     }
                 } catch(e) {}
+                extrairId(ultimoReverterWin); // o texto pode ter mudado desde a última verificação
             }
 
             if (foiConfirmado && idsCandidatos) {
@@ -469,14 +660,14 @@ function iniciarScript() {
                     .map(function(s) { return s.trim(); }) 
                     .filter(function(s) { return s !== ""; }); 
                 if (novosIds.length > 0) { 
-                    const chave    = novosIds.slice().sort().join(";"); 
-                    const jaExiste = listaGrupos.some(function(g) { 
-                        return g.ids.slice().sort().join(";") === chave; 
-                    }); 
-                    if (!jaExiste) { 
-                        listaGrupos.push({ ids: novosIds, parcial: false, textoExtra: "" }); 
-                        SwingUtilities.invokeLater(function() { updateUI(); syncTags(); }); 
-                    } 
+                    const chave = chaveIds(novosIds);
+                    let grupo = listaGrupos.find(g => !g.enviadoEm && chaveIds(g.ids) === chave);
+                    if (!grupo) {
+                        grupo = { ids: novosIds, parcial: false, textoExtra: "", ds: null };
+                        listaGrupos.push(grupo);
+                        updateUI();
+                    }
+                    if (!esperas.some(espera => chaveIds(espera.ids) === chave)) esperas.push({ ids: novosIds, grupo: grupo });
                 } 
             } 
             idsCandidatos = "";
@@ -540,22 +731,12 @@ function iniciarScript() {
     const monitorTimer = new Timer(1000, new (Java.extend(ActionListener, { actionPerformed: function() { 
         if (!dialog.isVisible()) { monitorTimer.stop(); return; } 
  
-        if (pendingUpload && pendingUpload.fim && pendingUpload.fim.isDone()) {
-            const envio = pendingUpload;
-            pendingUpload = null;
-            const id = changesetDoEnvio(envio);
-            if (id > 0) {
-                txtNovoUpload.setText(String(id));
-                new Notification("Upload detectado: " + id + ". Enviando comentários...") 
-                    .setIcon(UIManager.getIcon("OptionPane.informationIcon")).show(); 
- 
-				// Usa o poller dinâmico do PleaseWaitDialog 
-                aguardarFimUploadEDisparar(id, envio.grupos);
-            } 
-        } 
- 
+        verificarEnvio();
+        verificarUnioes();
         monitorarJanelas(); 
+        verificarComandos();
     }}))()); 
+    verificarComandos(); // reversões anteriores ao script não contam
     monitorTimer.start(); 
  
     UploadAction.registerUploadHook(uploadHook, true);
@@ -569,10 +750,7 @@ function iniciarScript() {
         try { if (monitorTimer) monitorTimer.stop(); } catch(e) {}
         try { UploadAction.unregisterUploadHook(uploadHook); } catch(e) {}
         try { MainApplication.getLayerManager().removeLayerChangeListener(layerHandler); } catch(e) {}
-        try {
-            const ds = MainApplication.getLayerManager().getEditDataSet();
-            if (ds) ds.addChangeSetTag("revert:id", null);
-        } catch(e) {}
+        try { retirarTags(); } catch(e) {}
 
         if (dialog) {
             try {

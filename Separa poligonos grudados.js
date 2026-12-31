@@ -692,7 +692,10 @@ if (globalThis.scriptCleanup) {
             try { mapView.removeTemporaryLayer(pintor); } catch(e) {}
             redesenhar();
         }
-        dialog.dispose();
+        // Sem os ouvintes antes do dispose: o "janela fechada" chega depois e, com o contexto
+        // do plugin já cancelado, derrubaria o JOSM
+        try { [...dialog.getWindowListeners()].forEach(o => dialog.removeWindowListener(o)); } catch(e) {}
+        try { dialog.dispose(); } catch(e) {}
         if (globalThis.scriptCleanup === encerrar) globalThis.scriptCleanup = null;
     }
 
@@ -741,6 +744,13 @@ if (globalThis.scriptCleanup) {
     DatasetEventManager.getInstance().addDatasetListener(ouveDados, FireMode.IN_EDT_CONSOLIDATED);
     MainApplication.getLayerManager().addActiveLayerChangeListener(ouveCamada);
     globalThis.scriptCleanup = encerrar;
+    // "Reset context" do plugin: fecha a janela e solta os ouvintes antes de o contexto morrer
+    if (typeof __josmContextResetHooks__ !== "undefined") {
+        __josmContextResetHooks__.register(encerrar);
+    }
+    if (typeof josmContextResetHooks !== "undefined") {
+        josmContextResetHooks.register(encerrar);
+    }
 
     dialog.pack();
     dialog.setResizable(false);

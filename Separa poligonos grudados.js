@@ -8,6 +8,8 @@ if (globalThis.scriptCleanup) {
     const MainApplication    = Java.type("org.openstreetmap.josm.gui.MainApplication");
     const Notification       = Java.type("org.openstreetmap.josm.gui.Notification");
     const MapViewPaintable   = Java.type("org.openstreetmap.josm.gui.layer.MapViewPaintable");
+    const ImageProvider      = Java.type("org.openstreetmap.josm.tools.ImageProvider");
+    const ImageSizes         = Java.type("org.openstreetmap.josm.tools.ImageProvider$ImageSizes");
     const Config             = Java.type("org.openstreetmap.josm.spi.preferences.Config");
     const Node               = Java.type("org.openstreetmap.josm.data.osm.Node");
     const Way                = Java.type("org.openstreetmap.josm.data.osm.Way");
@@ -592,9 +594,12 @@ if (globalThis.scriptCleanup) {
 
     const distSalva = Math.min(100, Math.max(0.1, Config.getPref().getDouble(PREF_DISTANCIA, 10)));
     const spinner = new JSpinner(new SpinnerNumberModel(distSalva, 0.1, 100.0, 0.5));
-    const btnPrevia = new JToggleButton("Prévia");
-    const btnSeparar = new JButton("Separar");
-    const btnFechar = new JButton("Cancelar");
+    const icone = nome => {
+        try { return ImageProvider.get("", nome, ImageSizes.SMALLICON); } catch(e) { return null; }
+    };
+    const btnPrevia = new JToggleButton("Prévia", icone("eye"));
+    const btnSeparar = new JButton("Separar", icone("unglueways"));
+    const btnFechar = new JButton("Cancelar", icone("cancel"));
     const estado = new JLabel(" ");
     const DICA = "<html>Linhas nunca se movem: quem recua é o polígono.<br>" +
         "O primeiro polígono da seleção também fica no lugar.</html>";

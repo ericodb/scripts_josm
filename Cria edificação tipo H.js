@@ -58,7 +58,10 @@ if (globalThis.scriptCleanup) {
 var state = {
     polyWidth: 0, polyHeight: 0,
     cavityXWidth: 0, cavityYWidth: 0,
+    // Profundidades: direita e cima; as com 2, esquerda e baixo (iguais, se não separadas)
     cavityXDepth: 0, cavityYDepth: 0,
+    cavityXDepth2: 0, cavityYDepth2: 0,
+    separarX: false, separarY: false,
     dirXOut: false, dirYOut: false,
     cavityMode: 0,
     // Espelho: blocos em fila, encostados e com os nós da junção compartilhados
@@ -70,8 +73,8 @@ var state = {
     m_per_deg_lat: 111319.492, m_per_deg_lon: 0
 };
 
-const MEDIDAS    = ["polyWidth", "polyHeight", "cavityXWidth", "cavityYWidth", "cavityXDepth", "cavityYDepth"];
-const OPCOES     = ["cavityMode", "dirXOut", "dirYOut", "blocos", "lado", "cavidadeJuncao", "dividir"];
+const MEDIDAS    = ["polyWidth", "polyHeight", "cavityXWidth", "cavityYWidth", "cavityXDepth", "cavityYDepth", "cavityXDepth2", "cavityYDepth2"];
+const OPCOES     = ["cavityMode", "dirXOut", "dirYOut", "blocos", "lado", "cavidadeJuncao", "dividir", "separarX", "separarY"];
 const MEDIDA_MIN = 0.1;    // m
 const FOLGA      = 0.1;    // m, sobra mínima de parede ao ajustar as cavidades
 const TOL_NO     = 0.05;   // m, distância para reaproveitar um nó original
@@ -110,8 +113,8 @@ function rotatePoint(x, y, angle) {
 // As cavidades de dentro se cruzariam no canto do polígono?
 function cavidadesSeCruzam(m) {
     return state.cavityMode === 0 && !state.dirXOut && !state.dirYOut &&
-        m.cavityXWidth / 2 - (m.polyWidth  / 2 - m.cavityXDepth) > -0.02 &&
-        m.cavityYWidth / 2 - (m.polyHeight / 2 - m.cavityYDepth) > -0.02;
+        m.cavityXWidth / 2 - (m.polyWidth  / 2 - Math.max(m.cavityXDepth, m.cavityXDepth2)) > -0.02 &&
+        m.cavityYWidth / 2 - (m.polyHeight / 2 - Math.max(m.cavityYDepth, m.cavityYDepth2)) > -0.02;
 }
 
 function validarGeometria(m) {
@@ -122,27 +125,49 @@ function validarGeometria(m) {
     }
     if (temCavidadeY(state.cavityMode)) {
         if (m.cavityXWidth >= m.polyWidth) erros.push("Largura da cavidade X (" + f(m.cavityXWidth) + ") não cabe na largura total (" + f(m.polyWidth) + ").");
-        if (!state.dirYOut && m.cavityYDepth >= m.polyHeight / 2) erros.push("Profundidade Y (" + f(m.cavityYDepth) + ") passa da metade da altura (" + f(m.polyHeight / 2) + ").");
+        if (!state.dirYOut && m.cavityYDepth + m.cavityYDepth2 >= m.polyHeight) erros.push("As profundidades de cima e de baixo somam " + f(m.cavityYDepth + m.cavityYDepth2) + " e a altura é " + f(m.polyHeight) + ".");
     }
     if (temCavidadeX(state.cavityMode)) {
         if (m.cavityYWidth >= m.polyHeight) erros.push("Largura da cavidade Y (" + f(m.cavityYWidth) + ") não cabe na altura total (" + f(m.polyHeight) + ").");
-        if (!state.dirXOut && m.cavityXDepth >= m.polyWidth / 2) erros.push("Profundidade X (" + f(m.cavityXDepth) + ") passa da metade da largura (" + f(m.polyWidth / 2) + ").");
+        if (!state.dirXOut && m.cavityXDepth + m.cavityXDepth2 >= m.polyWidth) erros.push("As profundidades da direita e da esquerda somam " + f(m.cavityXDepth + m.cavityXDepth2) + " e a largura é " + f(m.polyWidth) + ".");
     }
     if (erros.length === 0 && cavidadesSeCruzam(m)) erros.push("As cavidades se cruzariam nos cantos.");
     return erros;
+}
+
+// Reduz por igual as duas profundidades opostas, se juntas não couberem
+function caberProfundidades(k, total) {
+    var fator = (total - 2 * FOLGA) / (state[k] + state[k + "2"]);
+    if (fator < 1) { state[k] *= fator; state[k + "2"] *= fator; }
+}
+
+// Sem profundidades separadas, os dois lados opostos têm a mesma medida
+function igualarProfundidades() {
+    if (!state.separarX) state.cavityXDepth2 = state.cavityXDepth;
+    if (!state.separarY) state.cavityYDepth2 = state.cavityYDepth;
 }
 
 // Reduz as cavidades que deixaram de caber (troca de modo, direção ou nº de blocos)
 function ajustarCavidades() {
     if (temCavidadeY(state.cavityMode)) {
         state.cavityXWidth = Math.min(state.cavityXWidth, state.polyWidth - FOLGA);
-        if (!state.dirYOut) state.cavityYDepth = Math.min(state.cavityYDepth, state.polyHeight / 2 - FOLGA);
+        if (!state.dirYOut) caberProfundidades("cavityYDepth", state.polyHeight);
     }
     if (temCavidadeX(state.cavityMode)) {
         state.cavityYWidth = Math.min(state.cavityYWidth, state.polyHeight - FOLGA);
-        if (!state.dirXOut) state.cavityXDepth = Math.min(state.cavityXDepth, state.polyWidth / 2 - FOLGA);
+        if (!state.dirXOut) caberProfundidades("cavityXDepth", state.polyWidth);
     }
-    if (cavidadesSeCruzam(state)) state.cavityXWidth = state.polyWidth - 2 * state.cavityXDepth - FOLGA;
+    if (cavidadesSeCruzam(state)) {
+        var largura = state.polyWidth - 2 * Math.max(state.cavityXDepth, state.cavityXDepth2) - FOLGA;
+        if (largura >= MEDIDA_MIN) {
+            state.cavityXWidth = largura;
+        } else {
+            // Cavidade lateral passa do meio: quem recua são as de cima e de baixo
+            var fundo = (state.polyHeight - state.cavityYWidth - FOLGA) / 2;
+            state.cavityYDepth  = Math.min(state.cavityYDepth,  fundo);
+            state.cavityYDepth2 = Math.min(state.cavityYDepth2, fundo);
+        }
+    }
 }
 
 // Mede de novo o bloco a partir do polígono desenhado, mantendo a proporção das cavidades
@@ -151,11 +176,12 @@ function redividir() {
     var w = state.defaults.polyWidth  / (espelhoHorizontal() ? n : 1);
     var h = state.defaults.polyHeight / (espelhoHorizontal() ? 1 : n);
     var fx = w / state.polyWidth, fy = h / state.polyHeight;
-    state.polyWidth  = w; state.cavityXWidth *= fx; state.cavityXDepth *= fx;
-    state.polyHeight = h; state.cavityYWidth *= fy; state.cavityYDepth *= fy;
+    state.polyWidth  = w; state.cavityXWidth *= fx; state.cavityXDepth *= fx; state.cavityXDepth2 *= fx;
+    state.polyHeight = h; state.cavityYWidth *= fy; state.cavityYDepth *= fy; state.cavityYDepth2 *= fy;
 }
 
-function generateGeometry(W, H, CW_X, CW_Y, D_X, D_Y, mode, outX, outY, semCavidade) {
+// fundos: profundidade em cada lado (0 cima, 1 esquerda, 2 baixo, 3 direita)
+function generateGeometry(W, H, CW_X, CW_Y, fundos, mode, outX, outY, semCavidade) {
     var hw = W / 2, hh = H / 2, h_cw_x = CW_X / 2, h_cw_y = CW_Y / 2;
     var basePoints = [{x: hw, y: hh}, {x: -hw, y: hh}, {x: -hw, y: -hh}, {x: hw, y: -hh}];
     var finalPoints = [];
@@ -171,7 +197,7 @@ function generateGeometry(W, H, CW_X, CW_Y, D_X, D_Y, mode, outX, outY, semCavid
             var yEdge = p1.y, xMid = (p1.x + p2.x) / 2;
             var inwardDir = (yEdge > 0) ? -1 : 1;
             if (outY) inwardDir *= -1;
-            var yD = yEdge + (D_Y * inwardDir);
+            var yD = yEdge + (fundos[i] * inwardDir);
             if (i === 0) {
                 finalPoints.push({x: xMid + h_cw_x, y: yEdge}, {x: xMid + h_cw_x, y: yD}, {x: xMid - h_cw_x, y: yD}, {x: xMid - h_cw_x, y: yEdge});
             } else {
@@ -181,7 +207,7 @@ function generateGeometry(W, H, CW_X, CW_Y, D_X, D_Y, mode, outX, outY, semCavid
             var xEdge = p1.x, yMid = (p1.y + p2.y) / 2;
             var inwardDir = (xEdge > 0) ? -1 : 1;
             if (outX) inwardDir *= -1;
-            var xD = xEdge + (D_X * inwardDir);
+            var xD = xEdge + (fundos[i] * inwardDir);
             if (i === 1) {
                 finalPoints.push({x: xEdge, y: yMid + h_cw_y}, {x: xD, y: yMid + h_cw_y}, {x: xD, y: yMid - h_cw_y}, {x: xEdge, y: yMid - h_cw_y});
             } else {
@@ -203,37 +229,47 @@ function paraLatLon(p) {
         state.centerLatLon.lon() + rot.x / state.m_per_deg_lon);
 }
 
+// Lado do primeiro bloco que corresponde ao lado i do bloco b: um sim, um não é espelhado
+function ladoOriginal(b, i) {
+    var troca = b % 2 === 1 && (i % 2 === 1) === espelhoHorizontal();
+    return troca ? (i + 2) % 4 : i;
+}
+
 // Contorno de cada bloco, em metros a partir do centro do polígono original.
-// O bloco é simétrico: espelhar pela parede comum equivale a deslocá-lo.
+// Cada bloco é o espelho do anterior pela parede comum.
 function gerarBlocos() {
     var horizontal = espelhoHorizontal();
     var sentido = (state.lado === 0 || state.lado === 2) ? 1 : -1;
     var frente = ladoDaJuncao();
-    var passo = horizontal ? state.polyWidth : state.polyHeight;
-    if (state.cavidadeJuncao) {
-        // Cavidade para fora: os blocos se encostam pelas saliências
-        if (horizontal && temCavidadeX(state.cavityMode) && state.dirXOut) passo += 2 * state.cavityXDepth;
-        if (!horizontal && temCavidadeY(state.cavityMode) && state.dirYOut) passo += 2 * state.cavityYDepth;
+    var medidas = [state.cavityYDepth, state.cavityXDepth2, state.cavityYDepth2, state.cavityXDepth];
+    // Cavidade para fora: os blocos se encostam pelas saliências
+    var saliente = state.cavidadeJuncao && (horizontal
+        ? temCavidadeX(state.cavityMode) && state.dirXOut
+        : temCavidadeY(state.cavityMode) && state.dirYOut);
+
+    var posicoes = [0];
+    for (var b = 1; b < state.blocos; b++) {
+        posicoes.push(posicoes[b - 1] + (horizontal ? state.polyWidth : state.polyHeight) +
+            (saliente ? 2 * medidas[ladoOriginal(b - 1, frente)] : 0));
     }
-    var inicio = state.dividir ? -(state.blocos - 1) / 2 : 0;
-    var blocos = [];
-    for (var b = 0; b < state.blocos; b++) {
+    var inicio = state.dividir ? posicoes[state.blocos - 1] / 2 : 0;
+
+    return posicoes.map(function(pos, b) {
         var semCavidade = [false, false, false, false];
         if (!state.cavidadeJuncao) {
             if (b < state.blocos - 1) semCavidade[frente] = true;
             if (b > 0) semCavidade[(frente + 2) % 4] = true;
         }
-        var desloc = (inicio + b) * passo * sentido;
-        blocos.push(generateGeometry(
+        var fundos = [0, 1, 2, 3].map(function(i) { return medidas[ladoOriginal(b, i)]; });
+        var desloc = (pos - inicio) * sentido;
+        return generateGeometry(
             state.polyWidth, state.polyHeight,
-            state.cavityXWidth, state.cavityYWidth,
-            state.cavityXDepth, state.cavityYDepth,
+            state.cavityXWidth, state.cavityYWidth, fundos,
             state.cavityMode, state.dirXOut, state.dirYOut, semCavidade
         ).map(function(p) {
             return { x: p.x + (horizontal ? desloc : 0), y: p.y + (horizontal ? 0 : desloc), canto: p.canto === true };
-        }));
-    }
-    return blocos;
+        });
+    });
 }
 
 // Desfaz a prévia só quando ela é o último comando, para nunca desfazer uma edição do usuário
@@ -337,6 +373,7 @@ function desenharPreview() {
 // Muda uma opção e adapta as medidas a ela
 function mudarOpcao(prop, valor) {
     state[prop] = valor;
+    igualarProfundidades();
     if (prop === "dividir" || (state.dividir && (prop === "blocos" || prop === "lado"))) redividir();
     ajustarCavidades();
 }
@@ -371,8 +408,14 @@ function linhasDoDestaque(tipo) {
                 case "cavidadesY":   if (temCav && !lateral) linhas.push(cav); break;
                 case "cavityYWidth": if (temCav && lateral)  linhas.push([cav[0], cav[1]], [cav[2], cav[3]]); break;
                 case "cavityXWidth": if (temCav && !lateral) linhas.push([cav[0], cav[1]], [cav[2], cav[3]]); break;
-                case "cavityXDepth": if (temCav && lateral)  linhas.push([cav[1], cav[2]]); break;
-                case "cavityYDepth": if (temCav && !lateral) linhas.push([cav[1], cav[2]]); break;
+                case "cavityXDepth":
+                case "cavityXDepth2":
+                    if (temCav && lateral && (!state.separarX || ladoOriginal(b, i) === (tipo === "cavityXDepth" ? 3 : 1))) linhas.push([cav[1], cav[2]]);
+                    break;
+                case "cavityYDepth":
+                case "cavityYDepth2":
+                    if (temCav && !lateral && (!state.separarY || ladoOriginal(b, i) === (tipo === "cavityYDepth" ? 0 : 2))) linhas.push([cav[1], cav[2]]);
+                    break;
             }
         });
     });
@@ -537,7 +580,9 @@ function main() {
         cavityXWidth: state.polyWidth  / 3,
         cavityYWidth: state.polyHeight / 3,
         cavityXDepth: state.polyWidth  / 10,
-        cavityYDepth: state.polyHeight / 10
+        cavityYDepth: state.polyHeight / 10,
+        cavityXDepth2: state.polyWidth  / 10,
+        cavityYDepth2: state.polyHeight / 10
     };
     Object.assign(state, state.defaults);
 
@@ -555,12 +600,14 @@ function main() {
     var fmt = function(v) { return Number(v).toFixed(2); };
 
     var updateLabels = function() {
-        state.labels.w.setText(  "Largura Total: "       + fmt(state.polyWidth)    + " m");
-        state.labels.h.setText(  "Altura Total: "        + fmt(state.polyHeight)   + " m");
-        state.labels.cwx.setText("Largura Cavidade X: "  + fmt(state.cavityXWidth) + " m");
-        state.labels.cwy.setText("Largura Cavidade Y: "  + fmt(state.cavityYWidth) + " m");
-        state.labels.dx.setText( "Profundidade X: "      + fmt(state.cavityXDepth) + " m");
-        state.labels.dy.setText( "Profundidade Y: "      + fmt(state.cavityYDepth) + " m");
+        state.labels.w.setText(  "Largura Total: "       + fmt(state.polyWidth)    + " m  ");
+        state.labels.h.setText(  "Altura Total: "        + fmt(state.polyHeight)   + " m  ");
+        state.labels.cwx.setText("Largura Cavidade X: "  + fmt(state.cavityXWidth) + " m  ");
+        state.labels.cwy.setText("Largura Cavidade Y: "  + fmt(state.cavityYWidth) + " m  ");
+        state.labels.dx.setText( (state.separarX ? "Profundidade Direita: " : "Profundidade X: ") + fmt(state.cavityXDepth) + " m  ");
+        state.labels.dy.setText( (state.separarY ? "Profundidade Cima: "    : "Profundidade Y: ") + fmt(state.cavityYDepth) + " m  ");
+        state.labels.dx2.setText("Profundidade Esquerda: " + fmt(state.cavityXDepth2) + " m  ");
+        state.labels.dy2.setText("Profundidade Baixo: "    + fmt(state.cavityYDepth2) + " m  ");
     };
 
     // Aplica uma mudança; se a geometria ficar inválida, volta tudo como estava
@@ -631,6 +678,12 @@ function main() {
     var allStepButtons = [];
 
     var createControlRow = function(labelKey, stateKey) {
+        var somar = function(passo) {
+            var novo = state[stateKey] + passo;
+            if (passo < 0) novo = Math.min(state[stateKey], Math.max(MEDIDA_MIN, novo));
+            state[stateKey] = novo;
+            igualarProfundidades();
+        };
         var p = new JPanel(new BorderLayout());
         state.labels[labelKey] = new JLabel();
         var bPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
@@ -640,8 +693,7 @@ function main() {
         btnMinus.setPreferredSize(new Dimension(58, 26));
         btnMinus.addActionListener(new ActionListener({
             actionPerformed: function() {
-                var novo = Math.max(MEDIDA_MIN, state[stateKey] - state.step);
-                if (novo < state[stateKey]) aplicar(function() { state[stateKey] = novo; });
+                if (state[stateKey] > MEDIDA_MIN) aplicar(function() { somar(-state.step); });
             }
         }));
 
@@ -650,15 +702,13 @@ function main() {
         btnPlus.setPreferredSize(new Dimension(58, 26));
         btnPlus.addActionListener(new ActionListener({
             actionPerformed: function() {
-                aplicar(function() { state[stateKey] += state.step; });
+                aplicar(function() { somar(state.step); });
             }
         }));
 
         realcar(p, stateKey);
-        realcar(btnMinus, stateKey, stateKey, function() {
-            state[stateKey] = Math.min(state[stateKey], Math.max(MEDIDA_MIN, state[stateKey] - state.step));
-        });
-        realcar(btnPlus, stateKey, stateKey, function() { state[stateKey] += state.step; });
+        realcar(btnMinus, stateKey, stateKey, function() { somar(-state.step); });
+        realcar(btnPlus, stateKey, stateKey, function() { somar(state.step); });
 
         bPanel.add(btnMinus);
         bPanel.add(btnPlus);
@@ -799,6 +849,25 @@ function main() {
         return { panel: p, radios: [r1, r2] };
     };
 
+    // Caixa que mostra a segunda linha de profundidade, para os lados opostos diferentes
+    var criarSeparar = function(prop, linha2, dica) {
+        var ck = new JCheckBox("Separar profundidades  ", false);
+        ck.setToolTipText(dica);
+        linha2.setVisible(false);
+        ck.addActionListener(new ActionListener({
+            actionPerformed: function() {
+                if (!aplicarOpcao(prop, ck.isSelected())) ck.setSelected(state[prop]);
+                linha2.setVisible(state[prop]);
+                ajustarJanela();
+            }
+        }));
+        return ck;
+    };
+    var ajustarJanela = function() {
+        dialog.pack();
+        dialog.setSize(new Dimension(Math.max(375, dialog.getPreferredSize().width), dialog.getPreferredSize().height + 20));
+    };
+
     var pSide = new JPanel();
     pSide.setLayout(new BoxLayout(pSide, BoxLayout.Y_AXIS));
     pSide.setBorder(BorderFactory.createTitledBorder("Lados: Direito / Esquerdo"));
@@ -807,6 +876,9 @@ function main() {
     pSide.add(resX.panel);
     pSide.add(createControlRow("cwy", "cavityYWidth"));
     pSide.add(createControlRow("dx",  "cavityXDepth"));
+    var linhaX2 = createControlRow("dx2", "cavityXDepth2");
+    pSide.add(linhaX2);
+    resX.panel.add(criarSeparar("separarX", linhaX2, "Ajusta a cavidade da direita e a da esquerda cada uma com sua profundidade"));
     mainPanel.add(pSide);
     realcar(pSide, "cavidadesX");
 
@@ -818,6 +890,9 @@ function main() {
     pTop.add(resY.panel);
     pTop.add(createControlRow("cwx", "cavityXWidth"));
     pTop.add(createControlRow("dy",  "cavityYDepth"));
+    var linhaY2 = createControlRow("dy2", "cavityYDepth2");
+    pTop.add(linhaY2);
+    resY.panel.add(criarSeparar("separarY", linhaY2, "Ajusta a cavidade de cima e a de baixo cada uma com sua profundidade"));
     mainPanel.add(pTop);
     realcar(pTop, "cavidadesY");
 
@@ -1006,8 +1081,7 @@ function main() {
     state.mapView = MainApplication.getMap().mapView;
     state.mapView.addTemporaryLayer(pintor);
 
-    dialog.pack();
-    dialog.setSize(new Dimension(Math.max(375, dialog.getPreferredSize().width), dialog.getPreferredSize().height + 20));
+    ajustarJanela();
     dialog.setLocationRelativeTo(MainApplication.getMainFrame());
     dialog.setVisible(true);
 }

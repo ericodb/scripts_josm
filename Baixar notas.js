@@ -7,16 +7,14 @@ const JButton        = Java.type("javax.swing.JButton");
 const UIManager      = Java.type("javax.swing.UIManager");
 const JScrollPane    = Java.type("javax.swing.JScrollPane");
 const JLabel         = Java.type("javax.swing.JLabel");
+const Box            = Java.type("javax.swing.Box");
 const BoxLayout      = Java.type("javax.swing.BoxLayout");
 const JProgressBar   = Java.type("javax.swing.JProgressBar");
 const JRadioButton         = Java.type("javax.swing.JRadioButton");
 const ButtonGroup          = Java.type("javax.swing.ButtonGroup");
 const JSpinner             = Java.type("javax.swing.JSpinner");
 const SpinnerNumberModel   = Java.type("javax.swing.SpinnerNumberModel");
-const JOptionPane    = Java.type("javax.swing.JOptionPane");
 const JTextField     = Java.type("javax.swing.JTextField");
-const JTextArea      = Java.type("javax.swing.JTextArea");
-const JSplitPane     = Java.type("javax.swing.JSplitPane");
 const JComboBox      = Java.type("javax.swing.JComboBox");
 const Timer          = Java.type("javax.swing.Timer");
 const BorderFactory  = Java.type("javax.swing.BorderFactory");
@@ -26,18 +24,20 @@ const Dimension    = Java.type("java.awt.Dimension");
 const FlowLayout   = Java.type("java.awt.FlowLayout");
 const Color        = Java.type("java.awt.Color");
 const Point        = Java.type("java.awt.Point");
+const MouseAdapter  = Java.type("java.awt.event.MouseAdapter");
 const WindowAdapter = Java.type("java.awt.event.WindowAdapter");
 
-const JavaURL           = Java.type("java.net.URL");
-const URLEncoder        = Java.type("java.net.URLEncoder");
-const HttpURLConnection = Java.type("java.net.HttpURLConnection");
+const JavaString   = Java.type("java.lang.String");
+const URLEncoder   = Java.type("java.net.URLEncoder");
+const URI          = Java.type("java.net.URI");
+const HttpClient   = Java.type("java.net.http.HttpClient");
+const HttpRequest  = Java.type("java.net.http.HttpRequest");
+const BodyHandlers = Java.type("java.net.http.HttpResponse$BodyHandlers");
+const Duration     = Java.type("java.time.Duration");
 
-const ByteArrayInputStream  = Java.type("java.io.ByteArrayInputStream");
-const ByteArrayOutputStream = Java.type("java.io.ByteArrayOutputStream");
-const AtomicReference       = Java.type("java.util.concurrent.atomic.AtomicReference");
-const FutureTask            = Java.type("java.util.concurrent.FutureTask");
-const Executors             = Java.type("java.util.concurrent.Executors");
-const ArrayList             = Java.type("java.util.ArrayList");
+const ByteArrayInputStream = Java.type("java.io.ByteArrayInputStream");
+const Executors            = Java.type("java.util.concurrent.Executors");
+const ArrayList            = Java.type("java.util.ArrayList");
 
 const Normalizer     = Java.type("java.text.Normalizer");
 const NormalizerForm = Java.type("java.text.Normalizer$Form");
@@ -51,59 +51,10 @@ const Coordinate     = Java.type("org.openstreetmap.gui.jmapviewer.Coordinate");
 const MapPolygonImpl = Java.type("org.openstreetmap.gui.jmapviewer.MapPolygonImpl");
 const JMapViewer     = Java.type("org.openstreetmap.gui.jmapviewer.JMapViewer");
 
-const Proxy             = Java.type("java.lang.reflect.Proxy");
-const InvocationHandler = Java.type("java.lang.reflect.InvocationHandler");
-const RunnableClass     = Java.type("java.lang.Runnable").class;
-
-function makeDownloadTask(urlStr) {
-    const JavaString = Java.type("java.lang.String");
-    const jUrl = new JavaString(urlStr);
-
-    // AtomicReference armazena o resultado (byte[], null, ou "ERR:mensagem")
-    const result = new AtomicReference(null);
-    const handler = Proxy.newProxyInstance(
-        Java.type("java.lang.Thread").currentThread().getContextClassLoader(),
-        [InvocationHandler.class],
-        {
-            invoke: function(proxy, method, args) {
-                return null;
-            }
-        }
-    );
-
-    const HttpClient  = Java.type("java.net.http.HttpClient");
-    const HttpRequest = Java.type("java.net.http.HttpRequest");
-    const HttpResponse = Java.type("java.net.http.HttpResponse");
-    const BodyHandlers = Java.type("java.net.http.HttpResponse$BodyHandlers");
-    const URI         = Java.type("java.net.URI");
-    const Duration    = Java.type("java.time.Duration");
-
-    // Cria cliente e requisição
-    const client = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(15))
-        .build();
-
-    const request = HttpRequest.newBuilder()
-        .uri(URI.create(jUrl))
-        .timeout(Duration.ofSeconds(30))
-        .header("User-Agent", "JOSM-Plugin-Notas/1.0")
-        .GET()
-        .build();
-
-    // sendAsync retorna CompletableFuture<HttpResponse<byte[]>>
-    const future = client.sendAsync(request, BodyHandlers.ofByteArray());
-
-    return future;
-}
-
-// Processa o resultado de um CompletableFuture<HttpResponse<byte[]>> concluído
-function processarFuture(future) {
-    const response = future.get();
-    const status   = response.statusCode();
-    if (status === 404 || status === 410) return null;
-    if (status >= 400) throw new Error("HTTP " + status);
-    return parsearBytes(response.body());
-}
+const ImageProvider  = Java.type("org.openstreetmap.josm.tools.ImageProvider");
+const ImageSizes     = Java.type("org.openstreetmap.josm.tools.ImageProvider$ImageSizes");
+const Path2D         = Java.type("java.awt.geom.Path2D$Double");
+const PathIterator   = Java.type("java.awt.geom.PathIterator");
 
 function parsearBytes(bytes) {
     if (bytes === null) return null;
@@ -115,49 +66,70 @@ function parsearBytes(bytes) {
 // Normalização
 
 function removeAcentos(txt) {
-    return Normalizer.normalize(txt, NormalizerForm.NFD)
+    return String(Normalizer.normalize(txt, NormalizerForm.NFD))
                      .replace(/[\u0300-\u036f]/g, "");
 }
 
 // Utilitários
 
+// Conteúdo próprio (JLabel) porque a Notification padrão corta textos de várias linhas
+function avisar(texto, icone) {
+    const html = texto.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                      .replace(/ /g, "&nbsp;").replace(/\n/g, "<br>");
+    const rotulo = new JLabel("<html>" + html + "</html>");
+    rotulo.setBorder(BorderFactory.createEmptyBorder(0, 0, 6, 24));
+    rotulo.setForeground(Color.BLACK);
+    const aviso = new Notification();
+    aviso.setContent(rotulo);
+    aviso.setIcon(UIManager.getIcon("OptionPane." + icone + "Icon")).show();
+}
+
+function icone(nome) {
+    try { return ImageProvider.get("", nome, ImageSizes.SMALLICON); } catch (e) { return null; }
+}
+
+function criarBotao(texto, nomeIcone) {
+    const b = new JButton(texto, icone(nomeIcone));
+    const d = b.getPreferredSize();
+    b.setPreferredSize(new Dimension(d.width + 6, Math.max(30, d.height)));
+    return b;
+}
+
+// Aceita o número da nota ou o link dela (.../note/123)
 function validarId(v) {
-    if (!v || v.trim() === "") {
-        new Notification("ID obrigatório.")
-            .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
+    if (!v) {
+        avisar("ID obrigatório.", "warning");
         return null;
     }
-    const n = parseInt(v, 10);
-    if (isNaN(n)) {
-        new Notification("ID inválido.")
-            .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
+    const m = /^#?(\d+)$/.exec(v) || /\/notes?\/(\d+)/.exec(v);
+    if (!m) {
+        avisar("ID inválido.", "warning");
         return null;
     }
-    return n;
+    return m[1];
 }
 
 function adicionarCamadaNotas(notas, nome) {
-    if (!nome) nome = "Notas";
     const camada = new NoteLayer(notas, nome);
     const lm     = MainApplication.getLayerManager();
     const layers = lm.getLayers().toArray();
     for (let i = 0; i < layers.length; i++) {
-        if (layers[i] instanceof NoteLayer &&
-                layers[i].getName() === camada.getName())
+        // Camada com comentários ainda não enviados é mantida
+        if (layers[i] instanceof NoteLayer && String(layers[i].getName()) === nome &&
+                !layers[i].isModified())
             lm.removeLayer(layers[i]);
     }
     lm.addLayer(camada);
 }
 
 // Nominatim
-// Retorna CompletableFuture<HttpResponse<byte[]>> para uma busca Nominatim.
 // O resultado é JSON com campo "boundingbox": [minlat, maxlat, minlon, maxlon]
 
 function urlNominatim(lugar, featuretype) {
     const lugClean = String(lugar).trim().replace(/\s+/g, " ");
     let url = "https://nominatim.openstreetmap.org/search?q=" +
-              URLEncoder.encode(lugClean, "UTF-8").replace(/\+/g, "%20") +
-              "&format=json&limit=5&accept-language=pt&polygon_geojson=1";
+              codificar(lugClean) +
+              "&format=json&limit=5&accept-language=pt&polygon_geojson=1&polygon_threshold=0.0002";
     if (featuretype) url += "&featuretype=" + featuretype;
     return url;
 }
@@ -241,121 +213,141 @@ function parsearNominatim(bytes) {
     } catch (e) { return null; }
 }
 
-// Ray-casting: ponto [lon, lat] dentro do anel [[lon,lat],...]?
-// Rejeição rápida por bbox do anel antes do algoritmo completo.
-function pontoNoAnel(lon, lat, anel) {
-    // Bbox rápido do anel — elimina a maioria sem ray-casting
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    for (let k = 0; k < anel.length; k++) {
-        if (anel[k][0] < minX) minX = anel[k][0];
-        if (anel[k][0] > maxX) maxX = anel[k][0];
-        if (anel[k][1] < minY) minY = anel[k][1];
-        if (anel[k][1] > maxY) maxY = anel[k][1];
-    }
-    if (lon < minX || lon > maxX || lat < minY || lat > maxY) return false;
+// Área selecionada
+// Os testes geométricos usam Path2D (Java) porque o polígono de um país tem
+// dezenas de milhares de pontos, e percorrê-los em JavaScript trava a janela.
 
-    // Ray-casting completo só para anéis cujo bbox contém o ponto
+function criarArea(bbox, aneis) {
+    const formas = [];
+    (aneis || []).forEach(function (anel) {
+        if (anel.length < 3) return;
+        const p = new Path2D(PathIterator.WIND_EVEN_ODD, anel.length + 1);
+        p.moveTo(anel[0][0], anel[0][1]);
+        for (let i = 1; i < anel.length; i++) p.lineTo(anel[i][0], anel[i][1]);
+        p.closePath();
+        const r = p.getBounds2D();
+        formas.push({ path: p, x0: r.getMinX(), x1: r.getMaxX(), y0: r.getMinY(), y1: r.getMaxY() });
+    });
+    return { bbox: bbox, formas: formas };
+}
+
+// Par-ímpar entre os anéis: um ponto dentro de um "buraco" do polígono fica fora da área.
+function pontoNaArea(lon, lat, area) {
+    const b = area.bbox;
+    if (lon < b[0] || lon > b[2] || lat < b[1] || lat > b[3]) return false;
+    if (area.formas.length === 0) return true;
     let dentro = false;
-    for (let i = 0, j = anel.length - 1; i < anel.length; j = i++) {
-        const xi = anel[i][0], yi = anel[i][1];
-        const xj = anel[j][0], yj = anel[j][1];
-        if (((yi > lat) !== (yj > lat)) &&
-            (lon < (xj - xi) * (lat - yi) / (yj - yi) + xi))
+    area.formas.forEach(function (f) {
+        if (lon >= f.x0 && lon <= f.x1 && lat >= f.y0 && lat <= f.y1 && f.path.contains(lon, lat))
             dentro = !dentro;
-    }
+    });
     return dentro;
 }
 
-// Verifica se o centro do bloco [minLon,minLat,maxLon,maxLat] cai
-// dentro de pelo menos um dos anéis do polígono.
-function blocoNoPoli(bl, aneis) {
-    if (!aneis) return true; // sem polígono → aceita tudo
-    const cx = (bl[0] + bl[2]) / 2;
-    const cy = (bl[1] + bl[3]) / 2;
-    for (let a = 0; a < aneis.length; a++)
-        if (pontoNoAnel(cx, cy, aneis[a])) return true;
-    return false;
+function blocoTocaArea(bl, area) {
+    if (area.formas.length === 0) return true;
+    return area.formas.some(function (f) {
+        return bl[0] <= f.x1 && bl[2] >= f.x0 && bl[1] <= f.y1 && bl[3] >= f.y0 &&
+               f.path.intersects(bl[0], bl[1], bl[2] - bl[0], bl[3] - bl[1]);
+    });
 }
 
-// Helpers de URL
-
-function gerarBlocos(minLon, minLat, maxLon, maxLat) {
+// Divide a área em blocos de até 5° x 5° (a API aceita no máximo 25 graus²) e
+// fica só com os que tocam o polígono. Países que cruzam o antimeridiano têm
+// bbox de -180 a 180, e o polígono descarta tudo o que está entre os dois lados.
+function gerarBlocos(area) {
+    const LADO = 4.99;
+    const b  = area.bbox;
+    const nx = Math.max(1, Math.ceil((b[2] - b[0]) / LADO));
+    const ny = Math.max(1, Math.ceil((b[3] - b[1]) / LADO));
+    const dx = (b[2] - b[0]) / nx, dy = (b[3] - b[1]) / ny;
     const blocos = [];
-    const MAX_LON_WIDTH = 2.5;     // mais estreito para EUA/Russia
-    const DIV_LAT = 10;            // mais divisões em latitude
-
-    const cruzaAntimeridiano = (maxLon - minLon > 180 || minLon > maxLon);
-
-    if (cruzaAntimeridiano) {
-        // Oeste
-        let lon = -180;
-        while (lon < 0) {
-            const lonEnd = Math.min(0, lon + MAX_LON_WIDTH);
-            gerarFaixa(lon, lonEnd, minLat, maxLat, DIV_LAT, blocos);
-            lon = lonEnd;
-        }
-        // Leste
-        lon = 0;
-        while (lon < 180) {
-            const lonEnd = Math.min(180, lon + MAX_LON_WIDTH);
-            gerarFaixa(lon, lonEnd, minLat, maxLat, DIV_LAT, blocos);
-            lon = lonEnd;
-        }
-    } else {
-        let lon = minLon;
-        while (lon < maxLon) {
-            const lonEnd = Math.min(maxLon, lon + MAX_LON_WIDTH);
-            gerarFaixa(lon, lonEnd, minLat, maxLat, DIV_LAT, blocos);
-            lon = lonEnd;
+    for (let i = 0; i < nx; i++) {
+        for (let j = 0; j < ny; j++) {
+            const bl = [b[0] + i * dx, b[1] + j * dy, b[0] + (i + 1) * dx, b[1] + (j + 1) * dy];
+            if (blocoTocaArea(bl, area)) blocos.push(bl);
         }
     }
     return blocos;
 }
 
-function gerarFaixa(lonMin, lonMax, latMin, latMax, divLat, blocos) {
-    const height = latMax - latMin;
-    const stepLat = height / divLat;
+// Tarefas de download
+// Cada tarefa é { url, limite, dividir }. Se a resposta vier cheia (limite
+// atingido) ou o servidor não der conta, dividir() devolve tarefas menores.
 
-    for (let j = 0; j < divLat; j++) {
-        const latStart = latMin + j * stepLat;
-        const latEnd   = Math.min(latMax, latStart + stepLat);
-        blocos.push([lonMin, latStart, lonMax, latEnd]);
+const API_NOTAS  = "https://api.openstreetmap.org/api/0.6/notes";
+const LIMITE     = 1000;  // acima disso o servidor costuma estourar o tempo (HTTP 503)
+const MAX_BLOCOS = 80;    // por usuário: com mais blocos que isso, compensa buscar por período
+
+function codificar(txt) {
+    return String(URLEncoder.encode(txt, "UTF-8")).replace(/\+/g, "%20");
+}
+
+// base: URL já com "?" e os filtros; recebe &bbox e &limit
+function tarefaBloco(base, bl, area) {
+    const minimo = bl[2] - bl[0] < 0.002 || bl[3] - bl[1] < 0.002;
+    const limite = minimo ? 10000 : LIMITE;
+    return {
+        url: base + "&bbox=" + bl.map(function (v) { return v.toFixed(6); }).join(",") + "&limit=" + limite,
+        limite: limite,
+        dividir: minimo ? null : function () {
+            const mx = (bl[0] + bl[2]) / 2, my = (bl[1] + bl[3]) / 2;
+            return [[bl[0], bl[1], mx, my], [mx, bl[1], bl[2], my],
+                    [bl[0], my, mx, bl[3]], [mx, my, bl[2], bl[3]]]
+                .filter(function (q) { return blocoTocaArea(q, area); })
+                .map(function (q) { return tarefaBloco(base, q, area); });
+        }
+    };
+}
+
+function tarefasPorArea(base, area) {
+    return gerarBlocos(area).map(function (bl) { return tarefaBloco(base, bl, area); });
+}
+
+// Período de criação da nota, em milissegundos
+function tarefaPeriodo(base, ini, fim) {
+    const iso = function (ms) { return new Date(ms).toISOString().substring(0, 19) + "Z"; };
+    return {
+        url: base + "&from=" + iso(ini) + "&to=" + iso(fim) + "&limit=" + LIMITE,
+        limite: LIMITE,
+        dividir: fim - ini < 60000 ? null : function () {
+            const meio = Math.floor((ini + fim) / 2);
+            return [tarefaPeriodo(base, ini, meio), tarefaPeriodo(base, meio, fim)];
+        }
+    };
+}
+
+function tarefasPorPeriodo(base) {
+    const tarefas = [];
+    const agora = Date.now() + 86400000;
+    let ini = Date.UTC(2004, 0, 1);
+    for (let ano = 2014; ini < agora; ano++) {
+        const fim = Math.min(agora, Date.UTC(ano, 0, 1));
+        tarefas.push(tarefaPeriodo(base, ini, fim));
+        ini = fim;
     }
+    return tarefas;
 }
 
-function montarUrlBbox(minLon, minLat, maxLon, maxLat, onlyOpen, diasFechadas) {
-    minLon = Math.max(-180, Math.min(180, minLon));
-    maxLon = Math.max(-180, Math.min(180, maxLon));
-    if (minLon > maxLon) [minLon, maxLon] = [maxLon, minLon];
-    // closed=0: só abertas | closed=-1: todas sem limite | closed=N: fechadas há até N dias
-    const closed = onlyOpen ? 0 : (diasFechadas !== undefined ? diasFechadas : -1);
-    return "https://api.openstreetmap.org/api/0.6/notes" +
-           "?bbox=" + minLon.toFixed(6) + "," + minLat.toFixed(6) + "," +
-                      maxLon.toFixed(6) + "," + maxLat.toFixed(6) +
-           "&limit=250&closed=" + closed;
-}
-
-
-function urlBuscaGlobalPalavra(palavra) {
-    const palClean = String(palavra).trim().replace(/\s+/g, " ");
-    return "https://api.openstreetmap.org/api/0.6/notes/search?q=" +
-           URLEncoder.encode(palClean, "UTF-8").replace(/\+/g, "%20") + "&limit=1000";
-}
-
-function urlNotaPorId(noteId) {
-    return "https://api.openstreetmap.org/api/0.6/notes/" + noteId;
-}
-
-function urlBuscaUsuario(usuario, onlyOpen, diasFechadas) {
-    const closed = onlyOpen ? 0 : (diasFechadas !== undefined ? diasFechadas : -1);
-    const userClean = String(usuario).trim().replace(/\s+/g, " ");
-    let url = "https://api.openstreetmap.org/api/0.6/notes/search?display_name=" +
-              URLEncoder.encode(userClean, "UTF-8").replace(/\+/g, "%20") + "&limit=10000";
-    url += "&closed=" + closed;
-    return url;
+// Primeiro um pedido só; quem tem poucas notas termina aí. Se vier cheio, a
+// busca é repartida pela área (quando ela é pequena o bastante) ou por ano.
+function tarefasUsuario(usuario, closed, area) {
+    const base = API_NOTAS + "/search?display_name=" + codificar(usuario) + "&closed=" + closed;
+    const porArea = area ? tarefasPorArea(base, area) : null;
+    if (porArea && porArea.length <= 4) return porArea;
+    const limite = area ? 200 : LIMITE;
+    return [{
+        url: base + "&limit=" + limite,
+        limite: limite,
+        dividir: function () {
+            return porArea && porArea.length <= MAX_BLOCOS ? porArea : tarefasPorPeriodo(base);
+        }
+    }];
 }
 
 // Classe principal
+
+const TEXTO_SEM_AREA = "Nenhuma área (refine com Estado, Cidade)";
 
 function NotasFinder() {
     this._setupUi();
@@ -365,19 +357,12 @@ function NotasFinder() {
 NotasFinder.prototype._setupUi = function () {
     // Campo de busca Nominatim
     this.fieldLugar  = new JTextField(25);
-    this.fieldLugar.setToolTipText("Ex: São Paulo, Minas Gerais, Brasil...");
-    this.btnBuscarLugar = new JButton("Buscar");
-
-    const painelLugar = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
-    painelLugar.add(new JLabel("Local:"));
-    painelLugar.add(this.fieldLugar);
-    painelLugar.add(this.btnBuscarLugar);
+    this.fieldLugar.setToolTipText("Ex: São Paulo, Minas Gerais, Brasil... Vazio = mundo todo");
+    this.btnBuscarLugar = criarBotao("Buscar", "dialogs/search");
 
     // Rótulo que mostra o bbox encontrado
-    this.labelBbox = new JLabel("Nenhuma área selecionada, (pode ser refinado com Estado,Cidade)");
+    this.labelBbox = new JLabel(TEXTO_SEM_AREA);
     this.labelBbox.setForeground(new Color(125, 125, 125));
-    const painelBbox = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
-    painelBbox.add(this.labelBbox);
 
     // Filtros
     const GridBagLayout      = Java.type("java.awt.GridBagLayout");
@@ -403,63 +388,61 @@ NotasFinder.prototype._setupUi = function () {
     grp.add(this.radioAbertas);
     grp.add(this.radioAbertasFechadas);
 
+    const self_r = this;
     // Spinner de dias para notas fechadas: -1=todas, 0=só abertas, N=fechadas há até N dias
     this.spinnerDias = new JSpinner(new SpinnerNumberModel(-1, -1, 30, 1));
-    this.spinnerDias.setPreferredSize(new Dimension(58, 22));
+    this.spinnerDias.setPreferredSize(new Dimension(64, this.spinnerDias.getPreferredSize().height));
     this.spinnerDias.setToolTipText("<html>Dias desde fechamento:<br>"
         + "<b>-1</b> = todas as notas fechadas<br>"
         + "<b>0</b> = apenas abertas<br>"
         + "<b>N</b> = fechadas há até Max. 30 dias</html>");
-    this.spinnerDias.setEnabled(false); // desabilitado quando "Apenas abertas" está ativo
+    const labelDias  = new JLabel("Dias:");
+    const labelDias2 = new JLabel("desde o fechamento (-1 = todas)");
+    const habilitarDias = function (sim) { // só vale com "Abertas e fechadas"
+        [labelDias, self_r.spinnerDias, labelDias2].forEach(function (c) { c.setEnabled(sim); });
+    };
 
-    // Habilita/desabilita spinner conforme o radio selecionado
-    const self_r = this;
+    this._habilitarDias = habilitarDias;
+    habilitarDias(false);
     this.radioAbertas.addActionListener(function() {
-        self_r.spinnerDias.setEnabled(false);
+        habilitarDias(false);
     });
     this.radioAbertasFechadas.addActionListener(function() {
-        self_r.spinnerDias.setEnabled(true);
+        habilitarDias(true);
     });
 
-    // Painel unificado: filtros + radios na col 0, dica na col 1 com gridheight=2
-    const painelFiltros = new JPanel(new GridBagLayout());
-    const gbc = new GridBagConstraints();
-    gbc.insets = new Insets(1, 2, 1, 2);
-    gbc.anchor = GridBagConstraints.NORTHWEST;
+    // Uma grade só para toda a janela: rótulos na coluna 0, controles na coluna 1
+    // e dica na coluna 2, para tudo ficar alinhado.
+    const grade = new JPanel(new GridBagLayout());
+    const por = function (comp, x, y, larg, extra) {
+        const c = new GridBagConstraints();
+        c.gridx = x; c.gridy = y; c.gridwidth = larg;
+        c.anchor = GridBagConstraints.WEST;
+        c.insets = new Insets(3, x === 0 ? 0 : 6, 3, 0);
+        Object.keys(extra || {}).forEach(function (k) { c[k] = extra[k]; });
+        grade.add(comp, c);
+    };
+    const HORIZ = GridBagConstraints.HORIZONTAL;
+    const linhaDias = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
+    linhaDias.add(this.spinnerDias);
+    linhaDias.add(Box.createHorizontalStrut(6));
+    linhaDias.add(labelDias2);
 
-    // Linha 0, col 0: filtro + valor
-    const painelEsqFiltros = new JPanel();
-    painelEsqFiltros.setLayout(new BoxLayout(painelEsqFiltros, BoxLayout.Y_AXIS));
-    const painelFiltro = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 1));
-    painelFiltro.add(new JLabel("Filtro:"));
-    painelFiltro.add(this.comboTipo);
-    const painelValor = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 1));
-    painelValor.add(new JLabel("Valor: "));
-    painelValor.add(this.fieldValor);
-    painelEsqFiltros.add(painelFiltro);
-    painelEsqFiltros.add(painelValor);
-    gbc.gridx = 0; gbc.gridy = 0; gbc.weightx = 0; gbc.fill = GridBagConstraints.NONE;
-    painelFiltros.add(painelEsqFiltros, gbc);
-
-    // Linha 1, col 0: radios + spinner de dias
-    const painelRadios = new JPanel();
-    painelRadios.setLayout(new BoxLayout(painelRadios, BoxLayout.Y_AXIS));
-    const painelAbertas = new JPanel(new FlowLayout(FlowLayout.LEFT, 2, 0));
-    painelAbertas.add(this.radioAbertas);
-    painelRadios.add(painelAbertas);
-    const painelFechadas = new JPanel(new FlowLayout(FlowLayout.LEFT, 2, 0));
-    painelFechadas.add(this.radioAbertasFechadas);
-    painelFechadas.add(new JLabel("Dias:"));
-    painelFechadas.add(this.spinnerDias);
-    painelRadios.add(painelFechadas);
-    gbc.gridx = 0; gbc.gridy = 1; gbc.weightx = 0; gbc.fill = GridBagConstraints.NONE;
-    painelFiltros.add(painelRadios, gbc);
-
-    // Col 1, linhas 0+1: dica HTML ocupa toda a altura (filtros + radios)
-    gbc.gridx = 1; gbc.gridy = 0; gbc.gridheight = 2;
-    gbc.weightx = 1; gbc.weighty = 1;
-    gbc.fill = GridBagConstraints.BOTH;
-    painelFiltros.add(this.labelDica, gbc);
+    por(new JLabel("Local:"), 0, 0, 1);
+    por(this.fieldLugar,      1, 0, 2, { fill: HORIZ, weightx: 1 });
+    por(this.btnBuscarLugar,  3, 0, 1);
+    por(this.labelBbox,       1, 1, 3, { fill: HORIZ });
+    por(this.miniMapa,        0, 2, 4, { fill: GridBagConstraints.BOTH, weighty: 1 });
+    por(new JLabel("Filtro:"), 0, 3, 1);
+    por(this.comboTipo,       1, 3, 1, { fill: HORIZ });
+    por(new JLabel("Valor:"), 0, 4, 1);
+    por(this.fieldValor,      1, 4, 1, { fill: HORIZ });
+    por(new JLabel("Notas:"), 0, 5, 1);
+    por(this.radioAbertas,    1, 5, 1);
+    por(this.radioAbertasFechadas, 1, 6, 1);
+    por(labelDias,            0, 7, 1);
+    por(linhaDias,            1, 7, 3);
+    por(this.labelDica,       2, 3, 2, { gridheight: 4, fill: GridBagConstraints.BOTH });
 
     // Painel de Progresso Embedded
     this.labelStatus = new JLabel("Aguardando busca...");
@@ -468,10 +451,11 @@ NotasFinder.prototype._setupUi = function () {
     this.barraProgresso.setStringPainted(true);
     this.barraProgresso.setPreferredSize(new Dimension(450, 22));
 
-    this.btnCancelarBusca = new JButton("Cancelar Busca", UIManager.getIcon("OptionPane.cancelIcon"));
+    this.btnCancelarBusca = criarBotao("Cancelar Busca", "cancel");
     this.btnCancelarBusca.setEnabled(false);
 
     const painelProgHeader = new JPanel(new BorderLayout(5, 0));
+    painelProgHeader.setBorder(BorderFactory.createEmptyBorder(0, 2, 4, 0));
     painelProgHeader.add(this.labelStatus, BorderLayout.CENTER);
     painelProgHeader.add(this.btnCancelarBusca, BorderLayout.EAST);
 
@@ -482,18 +466,15 @@ NotasFinder.prototype._setupUi = function () {
     this.painelProgresso.add(this.barraProgresso);
 
     // Painel principal
-    this.panel = new JPanel();
-    this.panel.setLayout(new BoxLayout(this.panel, BoxLayout.Y_AXIS));
-    this.panel.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
-    this.panel.add(painelLugar);
-    this.panel.add(painelBbox);
-    this.panel.add(this.miniMapa);
-    this.panel.add(painelFiltros);
-    this.panel.add(this.painelProgresso);
+    this.panel = new JPanel(new BorderLayout(0, 6));
+    this.panel.setBorder(BorderFactory.createEmptyBorder(8, 10, 4, 10));
+    this.panel.add(grade, BorderLayout.CENTER);
+    this.panel.add(this.painelProgresso, BorderLayout.SOUTH);
 
-    // bbox e polígono encontrados pelo Nominatim — null = nenhum
-    this._bbox  = null;
-    this._aneis = null;
+    this._area  = null; // área encontrada pelo Nominatim (ver criarArea) — null = nenhuma
+    this._lugar = "";   // texto que gerou a área
+    this._pararBusca = null; // encerra a busca de notas em andamento
+    this._pararLugar = null; // encerra a busca de local em andamento
 };
 
 NotasFinder.prototype._atualizarDica = function (tipo) {
@@ -502,14 +483,14 @@ NotasFinder.prototype._atualizarDica = function (tipo) {
             "<html><div style='color:#b36200;font-size:10px;padding:2px 4px;'>" +
             "<b>Usuário</b>: busca global<br>" +
             "ou restrita a um local.<br>" +
-            "Busca parcial de nome.</div></html>");
+            "Nome completo e exato,<br>como aparece no OSM.</div></html>");
     } else if (tipo === "ID") {
         this.labelDica.setText(
             "<html><div style='color:#b36200;font-size:10px;padding:2px 4px;'>" +
             "<b>ID</b> faz busca global direta.<br>" +
             "O campo Local será ignorado.<br>" +
-            "Digite o número da nota<br>" +
-            "no campo Valor.</div></html>");
+            "Digite o número ou o link<br>" +
+            "da nota no campo Valor.</div></html>");
     } else {
         this.labelDica.setText(
             "<html><div style='color:#b36200;font-size:10px;padding:2px 4px;'>" +
@@ -533,11 +514,18 @@ NotasFinder.prototype._setupListeners = function () {
         self._buscarNominatim();
     });
 
+    this.btnCancelarBusca.addActionListener(function (_e) {
+        if (!self._pararBusca) return;
+        self._pararBusca();
+        self.labelStatus.setText("Busca cancelada.");
+    });
+
     // Listener do combo: atualiza dica, radios e valida combinações
     this.comboTipo.addActionListener(function (_e) {
         const tipo = String(self.comboTipo.getSelectedItem());
         self.radioAbertas.setEnabled(tipo !== "ID");
         self.radioAbertasFechadas.setEnabled(tipo !== "ID");
+        self._habilitarDias(tipo !== "ID" && self.radioAbertasFechadas.isSelected());
         self._atualizarDica(tipo);
     });
     // Inicializa dica com o valor padrão do combo
@@ -549,8 +537,8 @@ NotasFinder.prototype._buscarNominatim = function () {
     const self  = this;
     const lugar = String(this.fieldLugar.getText()).trim();
     if (!lugar) {
-        new Notification("Digite um local para buscar.")
-            .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
+        this._definirArea(null);
+        avisar("Digite um local para buscar. Sem local, a busca é no mundo todo.", "information");
         return;
     }
 
@@ -558,22 +546,17 @@ NotasFinder.prototype._buscarNominatim = function () {
     const featuretypes = ["state", "country", null];
 
     this.btnBuscarLugar.setEnabled(false);
+    const textoAnterior = this.labelBbox.getText();
     this.labelBbox.setText("Buscando: " + lugar + "...");
-
-    const HttpClient   = Java.type("java.net.http.HttpClient");
-    const HttpRequest  = Java.type("java.net.http.HttpRequest");
-    const BodyHandlers = Java.type("java.net.http.HttpResponse$BodyHandlers");
-    const URI          = Java.type("java.net.URI");
-    const Duration     = Java.type("java.time.Duration");
 
     const client = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(10)).build();
 
     // Dispara uma requisição por featuretype em paralelo
     const futures = featuretypes.map(function(ft) {
-        const jUrl = new (Java.type("java.lang.String"))(urlNominatim(lugar, ft));
+        const url = urlNominatim(lugar, ft);
         const req  = HttpRequest.newBuilder()
-            .uri(URI.create(jUrl))
+            .uri(URI.create(url))
             .timeout(Duration.ofSeconds(15))
             .header("User-Agent", "JOSM-Plugin-Notas/1.0")
             .header("Accept-Language", "pt")
@@ -587,15 +570,17 @@ NotasFinder.prototype._buscarNominatim = function () {
     timerNom.addActionListener(function (_e) {
         if (futures.some(function(f) { return !f.isDone(); })) return;
         timerNom.stop();
+        self._pararLugar = null;
         self.btnBuscarLugar.setEnabled(true);
         try {
             // Mescla resultados deduplcando por osm_id — evita cidade=estado com mesmo nome
             const todos = [];
             const idsVistos = {};
+            let falhas = 0;
             futures.forEach(function(f) {
                 try {
                     const resp = f.get();
-                    if (resp.statusCode() >= 400) return;
+                    if (resp.statusCode() >= 400) { falhas++; return; }
                     const lista = parsearNominatim(resp.body());
                     if (!lista) return;
                     lista.forEach(function(r) {
@@ -605,13 +590,13 @@ NotasFinder.prototype._buscarNominatim = function () {
                             todos.push(r);
                         }
                     });
-                } catch(e) {}
+                } catch(e) { falhas++; }
             });
 
             if (todos.length === 0) {
-                self.labelBbox.setText("Local não encontrado: " + lugar);
-                self._bbox  = null;
-                self._aneis = null;
+                self._definirArea(null);
+                self.labelBbox.setText(falhas ? "O servidor de busca (Nominatim) não respondeu. Tente de novo."
+                                              : "Local não encontrado: " + lugar);
                 return;
             }
 
@@ -621,7 +606,6 @@ NotasFinder.prototype._buscarNominatim = function () {
                 escolhido = todos[0];
             } else {
                 const JList        = Java.type("javax.swing.JList");
-                const JScrollPane  = Java.type("javax.swing.JScrollPane");
                 const DefaultListModel = Java.type("javax.swing.DefaultListModel");
                 const ListSelectionModel = Java.type("javax.swing.ListSelectionModel");
 
@@ -643,8 +627,8 @@ NotasFinder.prototype._buscarNominatim = function () {
                 dlgSel.add(lblSel, BorderLayout.NORTH);
                 dlgSel.add(scroll, BorderLayout.CENTER);
 
-                const btnOkSel  = new JButton("OK",       UIManager.getIcon("OptionPane.yesIcon"));
-                const btnCanSel = new JButton("Cancelar", UIManager.getIcon("OptionPane.noIcon"));
+                const btnOkSel  = criarBotao("OK", "ok");
+                const btnCanSel = criarBotao("Cancelar", "cancel");
                 const pBtnSel   = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 6));
                 pBtnSel.add(btnOkSel); pBtnSel.add(btnCanSel);
                 dlgSel.add(pBtnSel, BorderLayout.SOUTH);
@@ -657,41 +641,55 @@ NotasFinder.prototype._buscarNominatim = function () {
                 });
                 btnCanSel.addActionListener(function() { dlgSel.dispose(); });
 
-                // Enter na lista confirma seleção
-                lista.addKeyListener(Java.extend(Java.type("java.awt.event.KeyAdapter"), {
-                    keyPressed: function(e) {
-                        if (e.getKeyCode() === 10) { // VK_ENTER
-                            selIdx[0] = lista.getSelectedIndex();
-                            dlgSel.dispose();
-                        }
-                    }
-                }));
+                // Enter ou duplo clique na lista confirmam a seleção
+                dlgSel.getRootPane().setDefaultButton(btnOkSel);
+                lista.addMouseListener(new (Java.extend(MouseAdapter, {
+                    mouseClicked: function(e) { if (e.getClickCount() === 2) btnOkSel.doClick(); }
+                }))());
 
+                self._dlgSel = dlgSel;
                 dlgSel.pack();
                 dlgSel.setLocationRelativeTo(MainApplication.getMainFrame());
                 dlgSel.setVisible(true); // modal — bloqueia até fechar
+                self._dlgSel = null;
 
                 if (selIdx[0] < 0) {
-                    self.labelBbox.setText("Seleção cancelada.");
+                    self.labelBbox.setText(textoAnterior); // mantém a área que já estava escolhida
                     return;
                 }
                 escolhido = todos[selIdx[0]];
             }
 
-            self._bbox  = escolhido.bbox;
-            self._aneis = escolhido.aneis;
-            const [minLon, minLat, maxLon, maxLat] = escolhido.bbox;
-            const temPoli = escolhido.aneis ? " (polígono)" : " (bbox)";
-            self.labelBbox.setText(
-                "Bbox: " + minLat.toFixed(3) + " → " + maxLat.toFixed(3) +
-                "  /  " + minLon.toFixed(3) + " → " + maxLon.toFixed(3) + temPoli);
-            self._atualizarMapa(escolhido.bbox, escolhido.aneis);
+            self._definirArea(escolhido.bbox, escolhido.aneis, lugar);
         } catch (ex) {
             self.labelBbox.setText("Erro ao buscar: " + ex);
-            self._bbox = null;
+            self._area = null;
         }
     });
+    this._pararLugar = function () {
+        timerNom.stop();
+        futures.forEach(function (f) { try { f.cancel(true); } catch (e) {} });
+        self._pararLugar = null;
+    };
     timerNom.start();
+};
+
+// Guarda a área escolhida e a mostra no mapa; sem bbox, volta para o mundo todo.
+NotasFinder.prototype._definirArea = function (bbox, aneis, lugar) {
+    if (!bbox) {
+        if (this._area) this._atualizarMapa(null);
+        this._area  = null;
+        this._lugar = "";
+        this.labelBbox.setText(TEXTO_SEM_AREA);
+        return;
+    }
+    this._area  = criarArea(bbox, aneis);
+    this._lugar = lugar;
+    this.labelBbox.setText(
+        "Lat " + bbox[1].toFixed(3) + " a " + bbox[3].toFixed(3) +
+        "  /  Lon " + bbox[0].toFixed(3) + " a " + bbox[2].toFixed(3) +
+        (aneis ? " (polígono)" : " (retângulo)"));
+    this._atualizarMapa(bbox, aneis);
 };
 
 // bbox = [minLon, minLat, maxLon, maxLat]
@@ -709,10 +707,14 @@ NotasFinder.prototype._atualizarMapa = function (bbox, aneis) {
 
     try {
         if (aneis && aneis.length > 0) {
-            // Desenha o contorno real do polígono — um MapPolygonImpl por anel
+            // Desenha o contorno real do polígono — um MapPolygonImpl por anel.
+            // Em polígonos grandes pula pontos e ilhas minúsculas: é só ilustração.
+            const nPontos = aneis.reduce(function (n, a) { return n + a.length; }, 0);
+            const passo   = Math.max(1, Math.ceil(nPontos / 3000));
             aneis.forEach(function(anel) {
+                if (anel.length < 3 * passo && aneis.length > 1) return;
                 const vList = new ArrayList();
-                for (let i = 0; i < anel.length; i++) {
+                for (let i = 0; i < anel.length; i += passo) {
                     vList.add(new Coordinate(anel[i][1], anel[i][0])); // lat, lon
                 }
                 // Fecha o anel se necessário
@@ -748,18 +750,17 @@ NotasFinder.prototype.run = function () {
     const dlg = new JDialog(MainApplication.getMainFrame(), "Baixar Notas", false);
     dlg.setDefaultCloseOperation(2);
 
-    const btnOk  = new JButton("Buscar Notas", UIManager.getIcon("OptionPane.okIcon"));
-    const btnCan = new JButton("Fechar",        UIManager.getIcon("OptionPane.noIcon"));
+    const btnOk  = criarBotao("Buscar Notas", "note_search");
+    const btnCan = criarBotao("Fechar", "cancel");
     this.btnOk = btnOk;
 
     const painelBotoes = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 6));
     painelBotoes.add(btnOk);
     painelBotoes.add(btnCan);
 
-    const painelTotal = new JPanel();
-    painelTotal.setLayout(new BoxLayout(painelTotal, BoxLayout.Y_AXIS));
-    painelTotal.add(this.panel);
-    painelTotal.add(painelBotoes);
+    const painelTotal = new JPanel(new BorderLayout());
+    painelTotal.add(this.panel, BorderLayout.CENTER);
+    painelTotal.add(painelBotoes, BorderLayout.SOUTH);
 
     dlg.setContentPane(painelTotal);
     dlg.pack();
@@ -769,6 +770,12 @@ NotasFinder.prototype.run = function () {
     const cleanup = function() {
         if (isCleanedUp) return;
         isCleanedUp = true;
+
+        // Para timers e downloads antes de fechar a janela
+        [self._pararBusca, self._pararLugar].forEach(function (parar) {
+            try { if (parar) parar(); } catch(e) {}
+        });
+        try { if (self._dlgSel) self._dlgSel.dispose(); } catch(e) {}
 
         if (dlg) {
             try {
@@ -802,6 +809,7 @@ NotasFinder.prototype.run = function () {
     }))());
 
     btnOk.addActionListener(function (_e) { self._iniciarBusca(); });
+    this.fieldValor.addActionListener(function (_e) { if (btnOk.isEnabled()) self._iniciarBusca(); });
     btnCan.addActionListener(function (_e) { cleanup(); });
 
     dlg.setVisible(true);
@@ -809,277 +817,203 @@ NotasFinder.prototype.run = function () {
 
 NotasFinder.prototype._iniciarBusca = function () {
     const tipoFiltro = String(this.comboTipo.getSelectedItem());
-    const valorRaw   = String(this.fieldValor.getText()).trim().replace(/\s+/g, " ");
-    const onlyOpen   = this.radioAbertas.isSelected();
-    const diasFechadas = onlyOpen ? 0 : Number(this.spinnerDias.getValue());
-    const valorNorm  = (tipoFiltro !== "ID" && valorRaw) ?
-                       removeAcentos(valorRaw.toLowerCase()) : "";
-    const idVal      = (tipoFiltro === "ID") ? validarId(valorRaw) : null;
+    const valor      = String(this.fieldValor.getText()).trim().replace(/\s+/g, " ");
+    // closed=0: só abertas | closed=-1: todas sem limite | closed=N: fechadas há até N dias
+    const closed     = this.radioAbertas.isSelected() ? 0 : Number(this.spinnerDias.getValue());
 
-    // Busca por ID — não precisa de bbox
+    // Busca por ID — ignora o campo Local
     if (tipoFiltro === "ID") {
-        if (idVal !== null)
-            this._buscaComTimer([urlNotaPorId(idVal)], null, null, null, "Nota " + idVal);
+        const id = validarId(valor);
+        if (id !== null)
+            this._executarBusca([{ url: API_NOTAS + "/" + id }], function () { return true; });
         return;
     }
 
-    // Busca por usuário usa /notes/search?display_name= com limit=10000
-    // bbox é opcional: sem bbox busca globalmente, com bbox restringe à área
-    if (tipoFiltro === "Usuário") {
-        if (!valorRaw) {
-            new Notification("Informe o nome do usuário.")
-                .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
-            return;
-        }
-        const bboxUsuario  = this._bbox  || null;
-        const aneisUsuario = this._aneis || null;
-        const onlyOpen2    = this.radioAbertas.isSelected();
-        const diasFechadas2 = onlyOpen2 ? 0 : Number(this.spinnerDias.getValue());
-        this._buscaUsuarioPaginado(valorRaw, bboxUsuario, aneisUsuario, onlyOpen2, diasFechadas2);
+    // O texto do campo Local precisa corresponder à área já buscada
+    const lugar = String(this.fieldLugar.getText()).trim();
+    if (!lugar) {
+        this._definirArea(null);
+    } else if (!this._area || lugar !== this._lugar) {
+        avisar("Clique em 'Buscar' para localizar \"" + lugar + "\" antes,\nou apague o campo Local.", "warning");
         return;
     }
-
-    // Busca por Palavra-chave sem bbox = busca global na API de search
-    if (tipoFiltro === "Palavra-chave" && !this._bbox) {
-        if (!valorRaw) {
-            new Notification("Informe a Palavra-chave ou busque um local primeiro.")
-                .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
-            return;
-        }
-        this._buscaComTimer([urlBuscaGlobalPalavra(valorRaw)], null, "Palavra-chave", valorNorm, "Busca global");
-        return;
-    }
-
-    // Busca regional — requer bbox do Nominatim
-    if (!this._bbox) {
-        new Notification("Busque um local no campo 'Local' antes de iniciar.")
-            .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
-        return;
-    }
-
-    if (!valorRaw && tipoFiltro !== "Palavra-chave") {
-        new Notification("Informe o valor para o filtro (" + tipoFiltro + ").")
-            .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
-        return;
-    }
-
-    const [minLon, minLat, maxLon, maxLat] = this._bbox;
-    const aneis = this._aneis;
-
-    // Gera blocos sobre o bbox e filtra pelos que caem dentro do polígono real.
-    const todosBlocos = gerarBlocos(minLon, minLat, maxLon, maxLat);
-    const blocos = todosBlocos.filter(function(bl) { return blocoNoPoli(bl, aneis); });
-
-    if (blocos.length === 0) {
-        new Notification("Nenhum bloco dentro da área. Tente buscar por região menor.")
-            .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
-        return;
-    }
-
-    this._buscaComTimer(
-        blocos.map(function(bl) { return montarUrlBbox(bl[0], bl[1], bl[2], bl[3], onlyOpen, diasFechadas); }),
-        blocos,
-        tipoFiltro, valorNorm, null);
-};
-
-// Motor central: Timer + HttpClient.sendAsync
-
-NotasFinder.prototype._buscaUsuarioPaginado = function(usuario, bbox, aneis, onlyOpen, diasFechadas) {
-    const userClean = String(usuario).trim().replace(/\s+/g, " ");
-    const url = urlBuscaUsuario(userClean, onlyOpen, diasFechadas);
-    const valorNorm = removeAcentos(userClean.toLowerCase());
-    this._buscaComTimer([url], null, "Usuário", valorNorm, "Usuário: " + userClean, bbox, aneis);
-};
-
-const NUM_WORKERS = 4; // máximo de downloads simultâneos
-
-NotasFinder.prototype._buscaComTimer = function (urls, blocos, tipoFiltro, valorNorm, label, bboxFiltro, aneisFiltro) {
-    const self    = this;
-    const total   = urls.length;
-    let cancelado = false;
-
-    // Configura UI do painel de progresso embedded
-    this.barraProgresso.setMinimum(0);
-    this.barraProgresso.setMaximum(total);
-    this.barraProgresso.setValue(0);
-    this.barraProgresso.setString("0 de " + total);
-    this.labelStatus.setText("Preparando " + total + " requisições...");
-    this.btnCancelarBusca.setEnabled(true);
-    if (this.btnOk) this.btnOk.setEnabled(false);
-
-    // Listener para o botão de cancelamento
-    const listenerCancel = function (_e) {
-        cancelado = true;
+    const area = this._area;
+    const naArea = function (note) {
+        const ll = note.getLatLon();
+        return !area || pontoNaArea(ll.lon(), ll.lat(), area);
     };
 
-    // Remove listeners anteriores
-    const listeners = this.btnCancelarBusca.getActionListeners();
-    for (let l = 0; l < listeners.length; l++) {
-        this.btnCancelarBusca.removeActionListener(listeners[l]);
-    }
-    this.btnCancelarBusca.addActionListener(listenerCancel);
-
-    function finalizarBuscaUI() {
-        self.btnCancelarBusca.setEnabled(false);
-        if (self.btnOk) self.btnOk.setEnabled(true);
+    if (tipoFiltro === "Usuário") {
+        if (!valor) {
+            avisar("Informe o nome do usuário.", "warning");
+            return;
+        }
+        // A API já devolve só as notas em que o usuário participou
+        this._executarBusca(tarefasUsuario(valor, closed, area), naArea);
+        return;
     }
 
-    const HttpClient   = Java.type("java.net.http.HttpClient");
-    const HttpRequest  = Java.type("java.net.http.HttpRequest");
-    const BodyHandlers = Java.type("java.net.http.HttpResponse$BodyHandlers");
-    const URI          = Java.type("java.net.URI");
-    const Duration     = Java.type("java.time.Duration");
+    // Palavra-chave
+    if (!area && !valor) {
+        avisar("Informe a Palavra-chave ou busque um local primeiro.", "warning");
+        return;
+    }
+    const valorNorm = removeAcentos(valor.toLowerCase());
+    const temTexto = function (note) {
+        if (!valorNorm) return true;
+        const comments = note.getComments().toArray();
+        for (let c = 0; c < comments.length; c++) {
+            const txt = removeAcentos(String(comments[c].getText() || "").toLowerCase());
+            if (txt.indexOf(valorNorm) !== -1) return true;
+        }
+        return false;
+    };
+    const tarefas = area
+        ? tarefasPorArea(API_NOTAS + "?closed=" + closed, area)
+        : [{ url: API_NOTAS + "/search?q=" + codificar(valor) + "&closed=" + closed + "&limit=" + LIMITE,
+             limite: LIMITE }];
+    this._executarBusca(tarefas, function (note) { return naArea(note) && temTexto(note); });
+};
 
+// Motor central: fila de tarefas + HttpClient.sendAsync, acompanhada por um Timer
+
+const NUM_WORKERS = 20; // máximo de downloads simultâneos (o servidor leva uns 5 s por bloco)
+
+NotasFinder.prototype._executarBusca = function (tarefas, aceita) {
+    const self  = this;
+    const fila  = tarefas.slice();
+    const ativas = [];
+    const notas = new ArrayList();
+    const vistos = {};
+    let total = fila.length, concluidos = 0, falhas = 0, incompletos = 0, pausaAte = 0;
+
+    if (total === 0) {
+        avisar("Nenhum bloco dentro da área. Busque o local novamente.", "warning");
+        return;
+    }
+
+    const executor = Executors.newFixedThreadPool(4);
     const client = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(15))
-        .executor(Executors.newFixedThreadPool(NUM_WORKERS))
-        .build();
-
-    let futures    = new Array(total).fill(null);
-    let disparados = false;
-
-    const notas_filtradas = new ArrayList();
-    const ids_vistos      = {};
-    let   concluidos      = 0;
-
-    // Timer verifica a cada 50ms quais futures terminaram
+        .connectTimeout(Duration.ofSeconds(15)).executor(executor).build();
     const timer = new Timer(50, null);
-    timer.setRepeats(true);
+
+    const encerrar = function () {
+        timer.stop();
+        ativas.forEach(function (a) { try { a.future.cancel(true); } catch (e) {} });
+        ativas.length = 0;
+        executor.shutdownNow();
+        self._pararBusca = null;
+        self.btnCancelarBusca.setEnabled(false);
+        self.btnOk.setEnabled(true);
+    };
+    this._pararBusca = encerrar;
+    this.btnCancelarBusca.setEnabled(true);
+    this.btnOk.setEnabled(false);
+
+    const atualizar = function () {
+        self.barraProgresso.setMaximum(total);
+        self.barraProgresso.setValue(concluidos);
+        self.barraProgresso.setString(concluidos + " de " + total);
+        self.labelStatus.setText(notas.size() + " nota(s) até agora...");
+    };
+    atualizar();
+
+    const repartir = function (tarefa) {
+        const partes = tarefa.dividir();
+        partes.forEach(function (p) { fila.push(p); });
+        total += partes.length;
+        concluidos++;
+    };
+
+    // Devolve uma mensagem se a busca inteira deve parar
+    const processar = function (tarefa, future) {
+        let status = 0, corpo = null;
+        try {
+            const resp = future.get();
+            status = resp.statusCode();
+            corpo  = resp.body();
+        } catch (ex) { /* sem conexão ou tempo esgotado: status 0 */ }
+
+        if (status === 404 || status === 410) { concluidos++; return null; }
+        if (status >= 400 && status < 500 && status !== 429) {
+            const msg = String(new JavaString(corpo, "UTF-8"));
+            if (/^User .* not known/.test(msg))
+                return "Usuário não encontrado no OSM.\nO nome precisa ser completo e exato, " +
+                       "com maiúsculas, minúsculas e acentos.";
+            falhas++; concluidos++;
+            return null;
+        }
+        let lidas = null;
+        if (status === 200) {
+            try { lidas = parsearBytes(corpo).toArray(); } catch (ex) { lidas = null; }
+        }
+        if (lidas === null) {
+            tarefa.tentativas = (tarefa.tentativas || 0) + 1;
+            if (status >= 500 && tarefa.dividir) {
+                repartir(tarefa);          // pesado demais para o servidor
+            } else if (tarefa.tentativas < 3) {
+                pausaAte = Date.now() + (status === 429 ? 5000 : 1000);
+                fila.push(tarefa);
+            } else {
+                falhas++; concluidos++;
+            }
+            return null;
+        }
+        for (let j = 0; j < lidas.length; j++) {
+            const nid = String(lidas[j].getId());
+            if (vistos[nid]) continue;
+            vistos[nid] = true;
+            if (aceita(lidas[j])) notas.add(lidas[j]);
+        }
+        if (tarefa.limite && lidas.length >= tarefa.limite) {
+            if (tarefa.dividir) { repartir(tarefa); return null; }
+            incompletos++;
+        }
+        concluidos++;
+        return null;
+    };
+
+    const finalizar = function () {
+        encerrar();
+        self.labelStatus.setText(notas.size() + " nota(s) encontrada(s)." +
+            (falhas ? " Falhas: " + falhas + "." : ""));
+        const extra = (falhas ? "\n" + falhas + " pedido(s) falharam; pode haver mais notas." : "") +
+            (incompletos ? "\nLimite de notas da API atingido; pode haver mais notas." : "");
+        if (notas.size() > 0) {
+            adicionarCamadaNotas(notas, "Notas");
+            avisar(notas.size() + " nota(s) encontrada(s)." + extra, extra ? "warning" : "information");
+        } else if (falhas) {
+            avisar("A busca falhou: o servidor do OSM não respondeu. Tente de novo.", "error");
+        } else {
+            avisar("Nenhuma nota encontrada com os filtros informados." + extra, "warning");
+        }
+    };
 
     timer.addActionListener(function (_e) {
-        if (!disparados) {
-            disparados = true;
-            self.labelStatus.setText("Disparando " + total + " requisições...");
-            for (let i = 0; i < urls.length; i++) {
-                const jUrl    = new (Java.type("java.lang.String"))(urls[i]);
-                const request = HttpRequest.newBuilder()
-                    .uri(URI.create(jUrl))
-                    .timeout(Duration.ofSeconds(30))
-                    .header("User-Agent", "JOSM-Plugin-Notas/1.0")
-                    .GET().build();
-                futures[i] = client.sendAsync(request, BodyHandlers.ofByteArray());
+        for (let i = 0; i < ativas.length; i++) {
+            if (!ativas[i].future.isDone()) continue;
+            const a = ativas.splice(i, 1)[0];
+            const erro = processar(a.tarefa, a.future);
+            if (erro) {
+                encerrar();
+                self.labelStatus.setText("Usuário não encontrado.");
+                avisar(erro, "warning");
+                return;
             }
-            return;
+            atualizar();
+            break; // uma resposta por vez, para a janela não travar
         }
-
-        if (cancelado) {
-            timer.stop();
-            futures.forEach(function(f) { try { if (f) f.cancel(true); } catch(e) {} });
-            self.labelStatus.setText("Busca cancelada.");
-            finalizarBuscaUI();
-            new Notification("Busca cancelada pelo usuário.")
-                .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
-            return;
+        while (fila.length > 0 && ativas.length < NUM_WORKERS && Date.now() >= pausaAte) {
+            const tarefa = fila.shift();
+            const req = HttpRequest.newBuilder()
+                .uri(URI.create(tarefa.url))
+                .timeout(Duration.ofSeconds(40))
+                .header("User-Agent", "JOSM-Plugin-Notas/1.0")
+                .GET().build();
+            ativas.push({ tarefa: tarefa, future: client.sendAsync(req, BodyHandlers.ofByteArray()) });
         }
-
-        // Percorre todos os futures ainda não processados
-        let algumPendente = false;
-        for (let i = 0; i < futures.length; i++) {
-            const f = futures[i];
-            if (f === null) continue;
-
-            if (!f.isDone()) {
-                algumPendente = true;
-                continue;
-            }
-
-            // Future concluído
-            futures[i] = null;
-            concluidos++;
-            self.barraProgresso.setValue(concluidos);
-            self.barraProgresso.setString(concluidos + " de " + total);
-
-            try {
-                const response = f.get();
-                const status   = response.statusCode();
-                if (status === 404 || status === 410) continue;
-                if (status >= 400) throw new Error("HTTP " + status);
-
-                const notes = parsearBytes(response.body());
-                if (!notes) continue;
-
-                const arr = notes.toArray();
-                for (let j = 0; j < arr.length; j++) {
-                    const note = arr[j];
-                    const nid  = String(note.getId());
-                    if (ids_vistos[nid]) continue;
-
-                    // Sem filtro (busca global/ID): aceita todas
-                    if (!tipoFiltro) {
-                        ids_vistos[nid] = true;
-                        notas_filtradas.add(note);
-                        continue;
-                    }
-
-                    let adiciona = false;
-                    const comments = note.getComments().toArray();
-                    if (tipoFiltro === "Usuário" && !bboxFiltro) {
-                        // Busca global por usuário: a API já filtra pelo display_name
-                        adiciona = true;
-                    } else {
-                        for (let c = 0; c < comments.length; c++) {
-                            if (tipoFiltro === "Palavra-chave") {
-                                const txt = removeAcentos(
-                                    String(comments[c].getText() || "").toLowerCase());
-                                if (txt.indexOf(valorNorm) !== -1) { adiciona = true; break; }
-                            } else if (tipoFiltro === "Usuário") {
-                                const uobj  = comments[c].getUser();
-                                const uname = uobj ?
-                                    removeAcentos(String(uobj.getName()).trim().replace(/\s+/g, " ").toLowerCase()) : "";
-                                // Busca parcial — ex: "Mateusz Konieczny" ou "tarta"
-                                if (valorNorm && uname.indexOf(valorNorm) !== -1) {
-                                    adiciona = true; break;
-                                }
-                            }
-                        }
-                    }
-                    // Filtro geográfico local para busca por usuário com área definida.
-                    if (adiciona && bboxFiltro) {
-                        const lat = note.getLatLon().lat();
-                        const lon = note.getLatLon().lon();
-                        // Rejeição rápida pelo bbox antes do ray-casting
-                        if (lon < bboxFiltro[0] || lon > bboxFiltro[2] ||
-                            lat < bboxFiltro[1] || lat > bboxFiltro[3]) {
-                            adiciona = false;
-                        } else if (aneisFiltro && aneisFiltro.length > 0) {
-                            // Polígono real disponível — verifica se está dentro de algum anel
-                            let dentroDoPoli = false;
-                            for (let a = 0; a < aneisFiltro.length; a++) {
-                                if (pontoNoAnel(lon, lat, aneisFiltro[a])) {
-                                    dentroDoPoli = true;
-                                    break;
-                                }
-                            }
-                            if (!dentroDoPoli) adiciona = false;
-                        }
-                    }
-                    if (adiciona) { ids_vistos[nid] = true; notas_filtradas.add(note); }
-                }
-            } catch (ex) {
-                // Erro em um bloco não interrompe os demais
-            }
-        }
-
-        // Atualiza status
-        const pendentes = total - concluidos;
-        self.labelStatus.setText(concluidos + " de " + total + " concluídos" +
-            (pendentes > 0 ? " (" + pendentes + " em andamento)..." : ""));
-
-        // Todos concluídos
-        if (!algumPendente && concluidos === total) {
-            timer.stop();
-            finalizarBuscaUI();
-            if (notas_filtradas.size() > 0) {
-                adicionarCamadaNotas(notas_filtradas, "Notas");
-                new Notification(notas_filtradas.size() + " nota(s) encontrada(s).")
-                    .setIcon(UIManager.getIcon("OptionPane.informationIcon")).show();
-            } else {
-                new Notification("Nenhuma nota encontrada com os filtros informados.")
-                    .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
-            }
-        }
+        if (fila.length === 0 && ativas.length === 0) finalizar();
     });
-
     timer.start();
 };
 

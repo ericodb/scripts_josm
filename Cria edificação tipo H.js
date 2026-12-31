@@ -34,6 +34,11 @@ const TitledBorder    = Java.type("javax.swing.border.TitledBorder");
 const WindowAdapter   = Java.extend(Java.type("java.awt.event.WindowAdapter"));
 const ActionListener  = Java.extend(Java.type("java.awt.event.ActionListener"));
 const ChangeListener  = Java.extend(Java.type("javax.swing.event.ChangeListener"));
+const MouseAdapter    = Java.extend(Java.type("java.awt.event.MouseAdapter"));
+const MapViewPaintable = Java.extend(Java.type("org.openstreetmap.josm.gui.layer.MapViewPaintable"));
+const Path2D          = Java.type("java.awt.geom.Path2D$Double");
+const BasicStroke     = Java.type("java.awt.BasicStroke");
+const RenderingHints  = Java.type("java.awt.RenderingHints");
 const Dimension       = Java.type("java.awt.Dimension");
 const Insets          = Java.type("java.awt.Insets");
 const FlowLayout      = Java.type("java.awt.FlowLayout");
@@ -59,12 +64,14 @@ var state = {
     // Espelho: blocos em fila, encostados e com os nós da junção compartilhados
     blocos: 1, lado: 0, cavidadeJuncao: true, dividir: false,
     layer: null, poly: null, nosOriginais: [], ways: [],
+    destaque: null, mapView: null,
     previewCmd: null, centerLatLon: null, anglePoly: 0,
     labels: {}, btns: {}, defaults: {},
     m_per_deg_lat: 111319.492, m_per_deg_lon: 0
 };
 
 const MEDIDAS    = ["polyWidth", "polyHeight", "cavityXWidth", "cavityYWidth", "cavityXDepth", "cavityYDepth"];
+const OPCOES     = ["cavityMode", "dirXOut", "dirYOut", "blocos", "lado", "cavidadeJuncao", "dividir"];
 const MEDIDA_MIN = 0.1;    // m
 const FOLGA      = 0.1;    // m, sobra mínima de parede ao ajustar as cavidades
 const TOL_NO     = 0.05;   // m, distância para reaproveitar um nó original
@@ -155,7 +162,7 @@ function generateGeometry(W, H, CW_X, CW_Y, D_X, D_Y, mode, outX, outY, semCavid
 
     for (var i = 0; i < 4; i++) {
         var p1 = basePoints[i], p2 = basePoints[(i + 1) % 4];
-        finalPoints.push(p1);
+        finalPoints.push({x: p1.x, y: p1.y, canto: true});
         if (mode === 1 && (i === 0 || i === 2)) continue;
         if (mode === 2 && (i === 1 || i === 3)) continue;
         if (semCavidade[i]) continue;
@@ -185,11 +192,23 @@ function generateGeometry(W, H, CW_X, CW_Y, D_X, D_Y, mode, outX, outY, semCavid
     return finalPoints;
 }
 
+// Lado do bloco que encosta no seguinte, na ordem de generateGeometry:
+// 0 cima, 1 esquerda, 2 baixo, 3 direita
+function ladoDaJuncao() { return [3, 1, 0, 2][state.lado]; }
+
+function paraLatLon(p) {
+    var rot = rotatePoint(p.x, p.y, state.anglePoly);
+    return new LatLon(
+        state.centerLatLon.lat() + rot.y / state.m_per_deg_lat,
+        state.centerLatLon.lon() + rot.x / state.m_per_deg_lon);
+}
+
 // Contorno de cada bloco, em metros a partir do centro do polígono original.
 // O bloco é simétrico: espelhar pela parede comum equivale a deslocá-lo.
 function gerarBlocos() {
     var horizontal = espelhoHorizontal();
     var sentido = (state.lado === 0 || state.lado === 2) ? 1 : -1;
+    var frente = ladoDaJuncao();
     var passo = horizontal ? state.polyWidth : state.polyHeight;
     if (state.cavidadeJuncao) {
         // Cavidade para fora: os blocos se encostam pelas saliências
@@ -199,10 +218,8 @@ function gerarBlocos() {
     var inicio = state.dividir ? -(state.blocos - 1) / 2 : 0;
     var blocos = [];
     for (var b = 0; b < state.blocos; b++) {
-        // Lados na ordem de generateGeometry: 0 cima, 1 esquerda, 2 baixo, 3 direita
         var semCavidade = [false, false, false, false];
         if (!state.cavidadeJuncao) {
-            var frente = horizontal ? (sentido > 0 ? 3 : 1) : (sentido > 0 ? 0 : 2);
             if (b < state.blocos - 1) semCavidade[frente] = true;
             if (b > 0) semCavidade[(frente + 2) % 4] = true;
         }
@@ -213,7 +230,7 @@ function gerarBlocos() {
             state.cavityXDepth, state.cavityYDepth,
             state.cavityMode, state.dirXOut, state.dirYOut, semCavidade
         ).map(function(p) {
-            return { x: p.x + (horizontal ? desloc : 0), y: p.y + (horizontal ? 0 : desloc) };
+            return { x: p.x + (horizontal ? desloc : 0), y: p.y + (horizontal ? 0 : desloc), canto: p.canto === true };
         }));
     }
     return blocos;
@@ -256,9 +273,7 @@ function desenharPreview() {
             for (var i = 0; i < pontos.length; i++) {
                 if (Math.hypot(pontos[i].x - p.x, pontos[i].y - p.y) < 1e-4) return pontos[i].no;
             }
-            var rot = rotatePoint(p.x, p.y, state.anglePoly);
-            var lon = state.centerLatLon.lon() + (rot.x / state.m_per_deg_lon);
-            var lat = state.centerLatLon.lat() + (rot.y / state.m_per_deg_lat);
+            var pos = paraLatLon(p), lon = pos.lon(), lat = pos.lat();
             if (isNaN(lat) || isNaN(lon)) throw "Coordenada inválida";
 
             // Canto que não saiu do lugar: mantém o nó original (e a ligação com os vizinhos)
@@ -270,7 +285,7 @@ function desenharPreview() {
             if (no) {
                 usados.push(no);
             } else {
-                no = new Node(new LatLon(lat, lon));
+                no = new Node(pos);
                 cmds.add(new AddCommand(ds, no));
             }
             pontos.push({ x: p.x, y: p.y, no: no });
@@ -317,6 +332,118 @@ function desenharPreview() {
         avisar(["Erro na geometria."], "errorIcon");
         return false;
     }
+}
+
+// Muda uma opção e adapta as medidas a ela
+function mudarOpcao(prop, valor) {
+    state[prop] = valor;
+    if (prop === "dividir" || (state.dividir && (prop === "blocos" || prop === "lado"))) redividir();
+    ajustarCavidades();
+}
+
+// ── Destaque no mapa: o que o controle sob o mouse altera ──
+
+// Linhas do contorno atual que o destaque "tipo" acende
+function linhasDoDestaque(tipo) {
+    var linhas = [], blocos = gerarBlocos(), frente = ladoDaJuncao();
+    blocos.forEach(function(contorno, b) {
+        if (tipo === "ultimoBloco" && b < blocos.length - 1) return;
+        var lado = -1, lados = [];
+        contorno.forEach(function(p) {
+            if (p.canto) lados[++lado] = [];
+            lados[lado].push(p);
+        });
+        lados.forEach(function(pts, i) {
+            var parede = pts.concat([lados[(i + 1) % 4][0]]);
+            var cav = pts.slice(1);              // vazio quando o lado não tem cavidade
+            var lateral = i % 2 === 1;           // esquerda ou direita
+            var temCav = cav.length === 4;
+            switch (tipo) {
+                case "ultimoBloco":
+                case "contorno":     linhas.push(parede); break;
+                case "polyWidth":    if (lateral)  linhas.push(parede); break;
+                case "polyHeight":   if (!lateral) linhas.push(parede); break;
+                case "juncao":
+                    if ((i === frente && b < blocos.length - 1) || (i === (frente + 2) % 4 && b > 0)) linhas.push(parede);
+                    break;
+                case "cavidades":    if (temCav) linhas.push(cav); break;
+                case "cavidadesX":   if (temCav && lateral)  linhas.push(cav); break;
+                case "cavidadesY":   if (temCav && !lateral) linhas.push(cav); break;
+                case "cavityYWidth": if (temCav && lateral)  linhas.push([cav[0], cav[1]], [cav[2], cav[3]]); break;
+                case "cavityXWidth": if (temCav && !lateral) linhas.push([cav[0], cav[1]], [cav[2], cav[3]]); break;
+                case "cavityXDepth": if (temCav && lateral)  linhas.push([cav[1], cav[2]]); break;
+                case "cavityYDepth": if (temCav && !lateral) linhas.push([cav[1], cav[2]]); break;
+            }
+        });
+    });
+    return linhas;
+}
+
+// Como ficaria depois do clique: calcula com a mudança e devolve o estado como estava
+function linhasDepois(previa) {
+    var antes = {};
+    MEDIDAS.concat(OPCOES).forEach(function(k) { antes[k] = state[k]; });
+    try {
+        if (previa.mudanca() === false) return [];
+        return validarGeometria(state).length > 0 ? [] : linhasDoDestaque(previa.tipo);
+    } finally {
+        Object.assign(state, antes);
+    }
+}
+
+function pintarDestaque(g0, mv) {
+    if (!state.destaque) return;
+    var g = g0.create();
+    try {
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        var caminho = function(linhas) {
+            var path = new Path2D();
+            linhas.forEach(function(pts) {
+                pts.forEach(function(p, i) {
+                    var t = mv.getPoint2D(paraLatLon(p));
+                    if (i === 0) path.moveTo(t.getX(), t.getY()); else path.lineTo(t.getX(), t.getY());
+                });
+            });
+            return path;
+        };
+        var tracar = function(path, cor, largura, tracejado) {
+            g.setColor(cor);
+            g.setStroke(tracejado
+                ? new BasicStroke(largura, BasicStroke.CAP_BUTT, BasicStroke.JOIN_ROUND, 10, [8, 5], 0)
+                : new BasicStroke(largura, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            g.draw(path);
+        };
+
+        var tipo = state.destaque.tipo, previa = state.destaque.previa;
+        var agora = linhasDoDestaque(tipo);
+        var brilho = caminho(agora);
+        if (tipo.indexOf("cavidades") === 0) {
+            g.setColor(new Color(0, 230, 255, 70));
+            g.fill(brilho);
+        }
+        [[16, 45], [11, 70], [7, 110]].forEach(function(c) {
+            tracar(brilho, new Color(0, 230, 255, c[1]), c[0], false);
+        });
+        tracar(brilho, new Color(225, 255, 255), 2.5, false);
+
+        // Tracejado: a nova posição, se o clique mudar alguma coisa
+        var depois = previa ? linhasDepois(previa) : [];
+        if (JSON.stringify(depois) !== JSON.stringify(agora)) {
+            var futuro = caminho(depois);
+            tracar(futuro, new Color(0, 0, 0, 150), 4.5, false);
+            tracar(futuro, new Color(255, 200, 0), 2.5, true);
+        }
+    } catch (e) {
+        java.lang.System.err.println("Erro no destaque: " + e);
+    } finally {
+        g.dispose();
+    }
+}
+
+function destacar(destaque) {
+    if (state.destaque === destaque) return;
+    state.destaque = destaque;
+    if (state.mapView) state.mapView.repaint();
 }
 
 function girar90(sinal) {
@@ -457,9 +584,7 @@ function main() {
         if (anterior === valor) return true;
         var antes = {};
         MEDIDAS.forEach(function(k) { antes[k] = state[k]; });
-        state[prop] = valor;
-        if (prop === "dividir" || (state.dividir && (prop === "blocos" || prop === "lado"))) redividir();
-        ajustarCavidades();
+        mudarOpcao(prop, valor);
         var erros = validarGeometria(state);
         if (erros.length > 0) {
             Object.assign(state, antes);
@@ -478,6 +603,28 @@ function main() {
     var ajustarBotao = function(b) {
         var d = b.getPreferredSize();
         b.setPreferredSize(new Dimension(d.width + 6, Math.max(30, d.height)));
+    };
+
+    // Cada controle registra o que acende no mapa; os filhos herdam do painel
+    var realces = [];
+    var realcar = function(comp, tipo, tipoPrevia, mudanca) {
+        realces.push({ comp: comp, destaque: {
+            tipo: tipo, previa: mudanca ? { tipo: tipoPrevia, mudanca: mudanca } : null } });
+    };
+    var ouvintesMouse = [];
+    var ligarRealces = function(comp, herdado) {
+        var proprio = realces.find(function(r) { return r.comp === comp; });
+        var destaque = proprio ? proprio.destaque : herdado;
+        if (destaque) {
+            var ouvinte = new MouseAdapter({
+                mouseEntered: function(_e) { destacar(destaque); },
+                mouseExited:  function(_e) { destacar(null); }
+            });
+            comp.addMouseListener(ouvinte);
+            ouvintesMouse.push([comp, ouvinte]);
+        }
+        var filhos = comp.getComponents ? comp.getComponents() : [];
+        for (var i = 0; i < filhos.length; i++) ligarRealces(filhos[i], destaque);
     };
 
     state.step = 0.5;
@@ -506,6 +653,12 @@ function main() {
                 aplicar(function() { state[stateKey] += state.step; });
             }
         }));
+
+        realcar(p, stateKey);
+        realcar(btnMinus, stateKey, stateKey, function() {
+            state[stateKey] = Math.min(state[stateKey], Math.max(MEDIDA_MIN, state[stateKey] - state.step));
+        });
+        realcar(btnPlus, stateKey, stateKey, function() { state[stateKey] += state.step; });
 
         bPanel.add(btnMinus);
         bPanel.add(btnPlus);
@@ -554,6 +707,7 @@ function main() {
             }
         }));
         rbModos.push(rb);
+        realcar(rb, "cavidades", "cavidades", function() { mudarOpcao("cavityMode", i); });
         groupCount.add(rb);
         pCount.add(rb);
     });
@@ -604,6 +758,19 @@ function main() {
         pEsp.add(p);
     });
     mainPanel.add(pEsp);
+    // Com um bloco só, mostra onde entraria o espelho
+    realcar(pEsp, "juncao", "ultimoBloco", function() {
+        if (state.blocos > 1) return false;
+        mudarOpcao("blocos", 2);
+    });
+    realcar(ckJuncao, "juncao", "juncao", function() {
+        if (!ckJuncao.isEnabled()) return false;
+        mudarOpcao("cavidadeJuncao", !state.cavidadeJuncao);
+    });
+    realcar(ckDividir, "juncao", "contorno", function() {
+        if (state.blocos < 2) return false;
+        mudarOpcao("dividir", !state.dividir);
+    });
 
     var pDim = new JPanel();
     pDim.setLayout(new BoxLayout(pDim, BoxLayout.Y_AXIS));
@@ -611,13 +778,15 @@ function main() {
     pDim.add(createControlRow("w", "polyWidth"));
     pDim.add(createControlRow("h", "polyHeight"));
     mainPanel.add(pDim);
+    realcar(pDim, "contorno");
 
-    var getDirPanel = function(stateProp) {
+    var getDirPanel = function(stateProp, tipo) {
         var p = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 0));
         var g = new ButtonGroup();
         var r1 = new JRadioButton("Dentro", true);
         var r2 = new JRadioButton("Fora", false);
         [r1, r2].forEach(function(r, i) {
+            realcar(r, tipo, tipo, function() { mudarOpcao(stateProp, i === 1); });
             r.addActionListener(new ActionListener({
                 actionPerformed: function() {
                     if (!aplicarOpcao(stateProp, i === 1)) (state[stateProp] ? r2 : r1).setSelected(true);
@@ -633,22 +802,24 @@ function main() {
     var pSide = new JPanel();
     pSide.setLayout(new BoxLayout(pSide, BoxLayout.Y_AXIS));
     pSide.setBorder(BorderFactory.createTitledBorder("Lados: Direito / Esquerdo"));
-    var resX = getDirPanel("dirXOut");
+    var resX = getDirPanel("dirXOut", "cavidadesX");
     state.btns.dirX = resX.radios;
     pSide.add(resX.panel);
     pSide.add(createControlRow("cwy", "cavityYWidth"));
     pSide.add(createControlRow("dx",  "cavityXDepth"));
     mainPanel.add(pSide);
+    realcar(pSide, "cavidadesX");
 
     var pTop = new JPanel();
     pTop.setLayout(new BoxLayout(pTop, BoxLayout.Y_AXIS));
     pTop.setBorder(BorderFactory.createTitledBorder("Lados: Cima / Baixo"));
-    var resY = getDirPanel("dirYOut");
+    var resY = getDirPanel("dirYOut", "cavidadesY");
     state.btns.dirY = resY.radios;
     pTop.add(resY.panel);
     pTop.add(createControlRow("cwx", "cavityXWidth"));
     pTop.add(createControlRow("dy",  "cavityYDepth"));
     mainPanel.add(pTop);
+    realcar(pTop, "cavidadesY");
 
     function setPanelEnabled(panel, isEnabled) {
         panel.setEnabled(isEnabled);
@@ -682,15 +853,22 @@ function main() {
     // Arredonda para o múltiplo de 0,5 mais próximo (nunca zero)
     var arredondar05 = function(v) { return Math.max(0.5, Math.round(v * 2) / 2); };
 
+    var arredondarTudo = function() {
+        MEDIDAS.forEach(function(k) { state[k] = arredondar05(state[k]); });
+    };
+    var resetarTudo = function() {
+        Object.assign(state, state.defaults);
+        redividir();
+        ajustarCavidades();
+    };
+
     var pReset = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 4));
 
     var btnArredondar = new JButton("Arredondar para 0,5");
     btnArredondar.setIcon(icone("dialogs/refresh"));
     btnArredondar.addActionListener(new ActionListener({
         actionPerformed: function() {
-            aplicar(function() {
-                MEDIDAS.forEach(function(k) { state[k] = arredondar05(state[k]); });
-            });
+            aplicar(arredondarTudo);
         }
     }));
 
@@ -698,18 +876,19 @@ function main() {
     btnReset.setIcon(icone("undo"));
     btnReset.addActionListener(new ActionListener({
         actionPerformed: function() {
-            aplicar(function() {
-                Object.assign(state, state.defaults);
-                redividir();
-                ajustarCavidades();
-            });
+            aplicar(resetarTudo);
         }
     }));
+    realcar(btnArredondar, "contorno", "contorno", arredondarTudo);
+    realcar(btnReset, "contorno", "contorno", resetarTudo);
     pReset.add(btnArredondar);
     pReset.add(btnReset);
 
     var pFinal = new JPanel(new FlowLayout(FlowLayout.CENTER, 15, 10));
 
+    var pintor = new MapViewPaintable({
+        paint: function(g, mv, _limites) { pintarDestaque(g, mv); }
+    });
     var isCleanedUp = false;
     var confirmed = false;
     var windowAdapter = null;
@@ -728,6 +907,15 @@ function main() {
     var cleanup = function() {
         if (isCleanedUp) return;
         isCleanedUp = true;
+
+        ouvintesMouse.forEach(function(o) {
+            try { o[0].removeMouseListener(o[1]); } catch(e) {}
+        });
+        state.destaque = null;
+        if (state.mapView) {
+            try { state.mapView.removeTemporaryLayer(pintor); state.mapView.repaint(); } catch(e) {}
+            state.mapView = null;
+        }
 
         if (!confirmed) {
             try { cancelar(); } catch(e) {}
@@ -812,6 +1000,11 @@ function main() {
 
     dialog.add(mainPanel, BorderLayout.CENTER);
     dialog.add(pBottom, BorderLayout.SOUTH);
+
+    ligarRealces(mainPanel, null);
+    ligarRealces(pBottom, null);
+    state.mapView = MainApplication.getMap().mapView;
+    state.mapView.addTemporaryLayer(pintor);
 
     dialog.pack();
     dialog.setSize(new Dimension(Math.max(375, dialog.getPreferredSize().width), dialog.getPreferredSize().height + 20));

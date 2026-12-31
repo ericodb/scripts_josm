@@ -27,6 +27,7 @@ const JButton            = Java.type("javax.swing.JButton");
 const JCheckBox          = Java.type("javax.swing.JCheckBox");
 const JPanel             = Java.type("javax.swing.JPanel");
 const JLabel             = Java.type("javax.swing.JLabel");
+const JPopupMenu         = Java.type("javax.swing.JPopupMenu");
 const BorderFactory      = Java.type("javax.swing.BorderFactory");
 const JTextComponent     = Java.type("javax.swing.text.JTextComponent");
 const WindowConstants    = Java.type("javax.swing.WindowConstants");
@@ -41,6 +42,7 @@ const SwingTimer         = Java.type("javax.swing.Timer");
 // --- Java.extend para listeners ---
 const ActionListener     = Java.extend(Java.type("java.awt.event.ActionListener"));
 const WindowAdapter      = Java.extend(Java.type("java.awt.event.WindowAdapter"));
+const MouseAdapter       = Java.extend(Java.type("java.awt.event.MouseAdapter"));
 const KeyEventDispatcher = Java.extend(Java.type("java.awt.KeyEventDispatcher"));
 
 const SwingUtilities     = Java.type("javax.swing.SwingUtilities");
@@ -504,7 +506,34 @@ const CulvertDialog = {
 
         const painel = new JPanel(new BorderLayout());
         painel.setBorder(BorderFactory.createEmptyBorder(8, 8, 6, 8));
-        painel.add(instrucao, BorderLayout.NORTH);
+        // Informação: aparece com o mouse sobre o ícone; o clique a mantém aberta
+        // até clicar em outro lugar ou apertar Esc.
+        const textoInfo = new JLabel("<html><b>Onde a divisão não é feita</b>" +
+            "<p style='margin-top:6px'>Caso na interseção a linha com tag waterway=* já tiver<br>" +
+            "tunnel=culvert + layer=-1, a divisão nesse local não será feita.</p>" +
+            "<p style='margin-top:6px'>Caso na interseção a linha com tag highway=* já tiver<br>" +
+            "bridge=yes + layer=1, a divisão nesse local não será feita.</p></html>");
+        textoInfo.setBorder(BorderFactory.createEmptyBorder(6, 8, 8, 8));
+        const balao = new JPopupMenu();
+        balao.setFocusable(false);
+        balao.add(textoInfo);
+        const iconeInfo = icone("", "info");
+        const info = new JLabel(iconeInfo ? "" : "(i)", iconeInfo, 0); // 0 = CENTER
+        info.setBorder(BorderFactory.createEmptyBorder(2, 8, 8, 4));
+        let fixado = false;
+        const mostrarInfo = () => {
+            if (!balao.isVisible()) balao.show(info, 0, info.getHeight());
+        };
+        info.addMouseListener(new MouseAdapter({
+            mouseEntered: _e => { if (!balao.isVisible()) fixado = false; mostrarInfo(); },
+            mouseExited:  _e => { if (!fixado) balao.setVisible(false); },
+            mousePressed: _e => { fixado = true; mostrarInfo(); }
+        }));
+
+        const topo = new JPanel(new BorderLayout());
+        topo.add(instrucao, BorderLayout.CENTER);
+        topo.add(info, BorderLayout.EAST);
+        painel.add(topo, BorderLayout.NORTH);
         painel.add(painelAtalho, BorderLayout.CENTER);
         painel.add(botoes, BorderLayout.SOUTH);
         dialog.setContentPane(painel);

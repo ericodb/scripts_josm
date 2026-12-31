@@ -508,11 +508,14 @@ const CulvertDialog = {
         painel.setBorder(BorderFactory.createEmptyBorder(8, 8, 6, 8));
         // Informação: aparece com o mouse sobre o ícone; o clique a mantém aberta
         // até clicar em outro lugar ou apertar Esc.
-        const textoInfo = new JLabel("<html><b>Onde a divisão não é feita</b>" +
-            "<p style='margin-top:6px'>Caso na interseção a linha com tag waterway=* já tiver<br>" +
-            "tunnel=culvert + layer=-1, a divisão nesse local não será feita.</p>" +
-            "<p style='margin-top:6px'>Caso na interseção a linha com tag highway=* já tiver<br>" +
-            "bridge=yes + layer=1, a divisão nesse local não será feita.</p></html>");
+        const textoInfo = new JLabel("<html>Onde a divisão não é feita:" +
+            "<p style='margin-top:4px'>Caso na interseção a linha com tag waterway=* já tiver<br>" +
+            "tunnel=culvert ou bridge=*, a divisão nesse local não será feita.</p>" +
+            "<p style='margin-top:4px'>Caso na interseção a linha com tag highway=* já tiver<br>" +
+            "bridge=* ou tunnel=*, a divisão nesse local não será feita.</p>" +
+            "<p style='margin-top:4px'>Vale com ou sem a tag layer.</p></html>");
+        const fonte = textoInfo.getFont();
+        textoInfo.setFont(fonte.deriveFont(0, fonte.getSize() - 2)); // 0 = Font.PLAIN
         textoInfo.setBorder(BorderFactory.createEmptyBorder(6, 8, 8, 24));
         const balao = new JPopupMenu();
         balao.setFocusable(false);

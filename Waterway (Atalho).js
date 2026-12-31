@@ -513,7 +513,7 @@ const CulvertDialog = {
             "tunnel=culvert + layer=-1, a divisão nesse local não será feita.</p>" +
             "<p style='margin-top:6px'>Caso na interseção a linha com tag highway=* já tiver<br>" +
             "bridge=yes + layer=1, a divisão nesse local não será feita.</p></html>");
-        textoInfo.setBorder(BorderFactory.createEmptyBorder(6, 8, 8, 8));
+        textoInfo.setBorder(BorderFactory.createEmptyBorder(6, 8, 8, 24));
         const balao = new JPopupMenu();
         balao.setFocusable(false);
         balao.add(textoInfo);

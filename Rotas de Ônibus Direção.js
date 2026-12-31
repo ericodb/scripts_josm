@@ -98,6 +98,71 @@ function ehParada(membro) {
         || p.get("railway") === "platform";
 }
 
+// Sentido de cada via pela ordem dos membros: "forward", "backward" ou null se não dá para saber.
+// Em cada trecho contínuo, escolhe os sentidos em que o fim de uma via encosta no começo da próxima.
+function descobrirSentidos(membros) {
+    const sentidos = membros.map(() => null);
+    const trechos = [];
+    let trecho = null;
+    membros.forEach((m, i) => {
+        if (!m.isWay() || ehParada(m)) return;
+        const via = m.getWay();
+        if (!via.isUsable() || via.getNodesCount() < 2) { trecho = null; return; }
+        const nos = Array.from(via.getNodes().toArray()).map(n => n.getUniqueId());
+        const fechada = via.isClosed(); // rotatória: entra e sai por qualquer nó
+        const v = { i: i, via: via, role: m.getRole(), fechada: fechada,
+            pontas: new Set(fechada ? nos : [nos[0], nos[nos.length - 1]]),
+            // estado 0 = forward, 1 = backward
+            entrada: fechada ? null : [nos[0], nos[nos.length - 1]],
+            saida: fechada ? null : [nos[nos.length - 1], nos[0]] };
+        const anterior = trecho && trecho[trecho.length - 1];
+        if (!anterior || !Array.from(v.pontas).some(n => anterior.pontas.has(n))) trechos.push(trecho = []);
+        trecho.push(v);
+    });
+
+    // 0 se a via a (no sentido sa) termina onde b (no sentido sb) começa
+    const salto = (a, sa, b, sb) => {
+        if (a.fechada && b.fechada) return 0;
+        if (a.fechada) return a.pontas.has(b.entrada[sb]) ? 0 : 1;
+        if (b.fechada) return b.pontas.has(a.saida[sa]) ? 0 : 1;
+        return a.saida[sa] === b.entrada[sb] ? 0 : 1;
+    };
+    // Menor custo do trecho com cada via em cada sentido; peso = custo de contrariar um role existente
+    const resolver = (vias, peso) => {
+        const proprio = (v, s) => (v.role === "forward" && s === 1) || (v.role === "backward" && s === 0) ? peso : 0;
+        const ida = [], volta = [];
+        const passo = (custos, k, k2, custoSalto) => [0, 1].map(s => proprio(vias[k], s) + (vias[k2]
+            ? Math.min(custos[k2][0] + custoSalto(0, s), custos[k2][1] + custoSalto(1, s)) : 0));
+        for (let k = 0; k < vias.length; k++)
+            ida[k] = passo(ida, k, k - 1, (s2, s) => salto(vias[k - 1], s2, vias[k], s));
+        for (let k = vias.length - 1; k >= 0; k--)
+            volta[k] = passo(volta, k, k + 1, (s2, s) => salto(vias[k], s, vias[k + 1], s2));
+        return vias.map((v, k) => {
+            const dif = (ida[k][0] + volta[k][0] - proprio(v, 0)) - (ida[k][1] + volta[k][1] - proprio(v, 1));
+            return v.fechada || Math.abs(dif) < 1e-9 ? null : dif < 0 ? "forward" : "backward";
+        });
+    };
+
+    trechos.forEach(vias => {
+        // Se os roles já existentes indicam a ordem contrária, percorre o trecho de trás para a frente
+        let saldo = 0;
+        resolver(vias, 0).forEach((s, k) => {
+            const role = vias[k].role;
+            if (s && (role === "forward" || role === "backward")) saldo += s === role ? 1 : -1;
+        });
+        if (saldo < 0) vias.reverse();
+        resolver(vias, 1e-6).forEach((s, k) => {
+            const via = vias[k].via;
+            // Sem resposta pela sequência, vale a mão única
+            if (!s && (/^(yes|true|1)$/.test(via.get("oneway")) || /^(roundabout|circular)$/.test(via.get("junction"))))
+                s = "forward";
+            else if (!s && /^(-1|reverse)$/.test(via.get("oneway"))) s = "backward";
+            sentidos[vias[k].i] = s;
+        });
+    });
+    return sentidos;
+}
+
 globalThis.busRouteTool = {
     dialog: null,
     tabela: null,
@@ -431,7 +496,7 @@ globalThis.busRouteTool = {
     // ───────────── 3. Direção ─────────────
 
     semRole: function(m) {
-        return m.isWay() && !m.getRole() && !ehParada(m);
+        return m.isWay() && m.getWay().isUsable() && !m.getRole() && !ehParada(m);
     },
 
     repintar: function() {
@@ -470,7 +535,7 @@ globalThis.busRouteTool = {
     trocarRoles: function(nome, novoRole) {
         const cmds = [];
         Array.from(this.activeRelation.getMembers().toArray()).forEach((m, i) => {
-            const role = novoRole(m);
+            const role = novoRole(m, i);
             if (role) cmds.push(new ChangeRelationMemberRoleCommand(this.activeRelation, i, role));
         });
         if (cmds.length) this.executar(nome, cmds);
@@ -482,8 +547,19 @@ globalThis.busRouteTool = {
     },
 
     fixRoles: function() {
-        const n = this.trocarRoles("Corrigir roles da rota", m => this.semRole(m) ? "forward" : null);
-        this.informar(plural(n, "role vazio virou", "roles vazios viraram") + " forward.");
+        const sentidos = descobrirSentidos(Array.from(this.activeRelation.getMembers().toArray()));
+        const duvidosas = new ArrayList();
+        const n = this.trocarRoles("Corrigir roles da rota", (m, i) => {
+            if (!this.semRole(m)) return null;
+            if (!sentidos[i]) duvidosas.add(m.getWay());
+            return sentidos[i] || "forward";
+        });
+        // As que ficaram no palpite saem selecionadas, prontas para "Inverter seleção"
+        if (!duvidosas.isEmpty()) this.dataSet().setSelected(duvidosas);
+        const d = duvidosas.size();
+        this.informar(plural(n, "role corrigido", "roles corrigidos") + (d === 0 ? " pela sequência das vias."
+            : ". Confira " + nVias(d) + " sem sentido claro, como forward (" +
+              (d === 1 ? "selecionada" : "selecionadas") + ")."), d > 0);
     },
 
     invertAllRoles: function() {
@@ -664,7 +740,7 @@ globalThis.busRouteTool = {
         ui.lblRota.setPreferredSize(new Dimension(300, ui.lblRota.getPreferredSize().height));
         ui.btnSetas = botao("Mostrar setas", "Azul: via com forward/backward. Amarelo: via sem direção.",
             () => this.toggleArrows());
-        ui.btnCorrigir = botao("Corrigir roles", "Vias sem role (amarelas) passam a forward",
+        ui.btnCorrigir = botao("Corrigir roles", "Dá forward ou backward às vias sem role (amarelas), pela ordem das vias na relação",
             () => this.fixRoles());
         ui.btnInverterSel = botao("Inverter seleção", "Inverte forward/backward das vias selecionadas, só nesta rota",
             () => this.invertSelectedWayRole());

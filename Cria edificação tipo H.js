@@ -7,9 +7,13 @@ const Node            = Java.type("org.openstreetmap.josm.data.osm.Node");
 const Way             = Java.type("org.openstreetmap.josm.data.osm.Way");
 const SequenceCommand = Java.type("org.openstreetmap.josm.command.SequenceCommand");
 const AddCommand      = Java.type("org.openstreetmap.josm.command.AddCommand");
+const ChangeNodesCommand = Java.type("org.openstreetmap.josm.command.ChangeNodesCommand");
 const DeleteCommand   = Java.type("org.openstreetmap.josm.command.DeleteCommand");
 const LatLon          = Java.type("org.openstreetmap.josm.data.coor.LatLon");
 const UndoRedoHandler = Java.type("org.openstreetmap.josm.data.UndoRedoHandler");
+
+const ImageProvider   = Java.type("org.openstreetmap.josm.tools.ImageProvider");
+const ImageSizes      = Java.type("org.openstreetmap.josm.tools.ImageProvider$ImageSizes");
 
 const JDialog         = Java.type("javax.swing.JDialog");
 const JPanel          = Java.type("javax.swing.JPanel");
@@ -20,12 +24,18 @@ const Box             = Java.type("javax.swing.Box");
 const UIManager       = Java.type("javax.swing.UIManager");
 const SwingUtilities  = Java.type("javax.swing.SwingUtilities");
 const JRadioButton    = Java.type("javax.swing.JRadioButton");
+const JCheckBox       = Java.type("javax.swing.JCheckBox");
+const JComboBox       = Java.type("javax.swing.JComboBox");
+const JSpinner        = Java.type("javax.swing.JSpinner");
+const SpinnerNumberModel = Java.type("javax.swing.SpinnerNumberModel");
 const ButtonGroup     = Java.type("javax.swing.ButtonGroup");
 const BorderFactory   = Java.type("javax.swing.BorderFactory");
 const TitledBorder    = Java.type("javax.swing.border.TitledBorder");
 const WindowAdapter   = Java.extend(Java.type("java.awt.event.WindowAdapter"));
 const ActionListener  = Java.extend(Java.type("java.awt.event.ActionListener"));
+const ChangeListener  = Java.extend(Java.type("javax.swing.event.ChangeListener"));
 const Dimension       = Java.type("java.awt.Dimension");
+const Insets          = Java.type("java.awt.Insets");
 const FlowLayout      = Java.type("java.awt.FlowLayout");
 const BorderLayout    = Java.type("java.awt.BorderLayout");
 const ArrayList       = Java.type("java.util.ArrayList");
@@ -46,13 +56,38 @@ var state = {
     cavityXDepth: 0, cavityYDepth: 0,
     dirXOut: false, dirYOut: false,
     cavityMode: 0,
-    previewCmd: null, deleteCmdRef: null,
-    referenceTags: {}, centerLatLon: null, anglePoly: 0,
+    // Espelho: blocos em fila, encostados e com os nós da junção compartilhados
+    blocos: 1, lado: 0, cavidadeJuncao: true, dividir: false,
+    layer: null, poly: null, nosOriginais: [], ways: [],
+    previewCmd: null, centerLatLon: null, anglePoly: 0,
     labels: {}, btns: {}, defaults: {},
     m_per_deg_lat: 111319.492, m_per_deg_lon: 0
 };
 
+const MEDIDAS    = ["polyWidth", "polyHeight", "cavityXWidth", "cavityYWidth", "cavityXDepth", "cavityYDepth"];
+const MEDIDA_MIN = 0.1;    // m
+const FOLGA      = 0.1;    // m, sobra mínima de parede ao ajustar as cavidades
+const TOL_NO     = 0.05;   // m, distância para reaproveitar um nó original
+const LADOS      = ["Direita", "Esquerda", "Cima", "Baixo"];
+
+// Identificam um único objeto: não são copiadas para os blocos espelhados
+const TAGS_UNICAS = ["name", "ref", "addr:housename", "wikidata", "wikipedia"];
+
 // FUNÇÕES AUXILIARES
+function avisar(linhas, icone) {
+    var html = linhas.map(function(l) { return l.replace(/ /g, "&nbsp;"); }).join("<br>");
+    var rotulo = new JLabel("<html>" + html + "</html>");
+    rotulo.setBorder(BorderFactory.createEmptyBorder(0, 0, 6, 24));
+    rotulo.setForeground(Color.BLACK);
+    var aviso = new Notification();
+    aviso.setContent(rotulo);
+    aviso.setIcon(UIManager.getIcon("OptionPane." + icone)).show();
+}
+
+function temCavidadeX(mode) { return mode === 0 || mode === 1; }   // direita/esquerda
+function temCavidadeY(mode) { return mode === 0 || mode === 2; }   // cima/baixo
+function espelhoHorizontal() { return state.lado < 2; }
+
 function getMetricConversion(lat) {
     var lat_rad = (Math.PI / 180) * lat;
     return state.m_per_deg_lat * Math.cos(lat_rad);
@@ -65,20 +100,55 @@ function rotatePoint(x, y, angle) {
     };
 }
 
-function validarGeometria(W, H, CW_X, CW_Y, D_X, D_Y, mode) {
+// As cavidades de dentro se cruzariam no canto do polígono?
+function cavidadesSeCruzam(m) {
+    return state.cavityMode === 0 && !state.dirXOut && !state.dirYOut &&
+        m.cavityXWidth / 2 - (m.polyWidth  / 2 - m.cavityXDepth) > -0.02 &&
+        m.cavityYWidth / 2 - (m.polyHeight / 2 - m.cavityYDepth) > -0.02;
+}
+
+function validarGeometria(m) {
     var erros = [];
-    if (mode === 0 || mode === 2) {
-        if (CW_X >= W) erros.push("Largura da cavidade X (" + CW_X.toFixed(2) + "m) maior ou igual à largura total (" + W.toFixed(2) + "m).");
-        if (D_Y >= H / 2) erros.push("Profundidade Y (" + D_Y.toFixed(2) + "m) maior ou igual à metade da altura (" + (H/2).toFixed(2) + "m).");
+    var f = function(v) { return v.toFixed(2) + " m"; };
+    if (MEDIDAS.some(function(k) { return !(m[k] >= MEDIDA_MIN - 1e-9); })) {
+        erros.push("Medida menor que " + f(MEDIDA_MIN) + ".");
     }
-    if (mode === 0 || mode === 1) {
-        if (CW_Y >= H) erros.push("Largura da cavidade Y (" + CW_Y.toFixed(2) + "m) maior ou igual à altura total (" + H.toFixed(2) + "m).");
-        if (D_X >= W / 2) erros.push("Profundidade X (" + D_X.toFixed(2) + "m) maior ou igual à metade da largura (" + (W/2).toFixed(2) + "m).");
+    if (temCavidadeY(state.cavityMode)) {
+        if (m.cavityXWidth >= m.polyWidth) erros.push("Largura da cavidade X (" + f(m.cavityXWidth) + ") não cabe na largura total (" + f(m.polyWidth) + ").");
+        if (!state.dirYOut && m.cavityYDepth >= m.polyHeight / 2) erros.push("Profundidade Y (" + f(m.cavityYDepth) + ") passa da metade da altura (" + f(m.polyHeight / 2) + ").");
     }
+    if (temCavidadeX(state.cavityMode)) {
+        if (m.cavityYWidth >= m.polyHeight) erros.push("Largura da cavidade Y (" + f(m.cavityYWidth) + ") não cabe na altura total (" + f(m.polyHeight) + ").");
+        if (!state.dirXOut && m.cavityXDepth >= m.polyWidth / 2) erros.push("Profundidade X (" + f(m.cavityXDepth) + ") passa da metade da largura (" + f(m.polyWidth / 2) + ").");
+    }
+    if (erros.length === 0 && cavidadesSeCruzam(m)) erros.push("As cavidades se cruzariam nos cantos.");
     return erros;
 }
 
-function generateGeometry(W, H, CW_X, CW_Y, D_X, D_Y, mode, outX, outY) {
+// Reduz as cavidades que deixaram de caber (troca de modo, direção ou nº de blocos)
+function ajustarCavidades() {
+    if (temCavidadeY(state.cavityMode)) {
+        state.cavityXWidth = Math.min(state.cavityXWidth, state.polyWidth - FOLGA);
+        if (!state.dirYOut) state.cavityYDepth = Math.min(state.cavityYDepth, state.polyHeight / 2 - FOLGA);
+    }
+    if (temCavidadeX(state.cavityMode)) {
+        state.cavityYWidth = Math.min(state.cavityYWidth, state.polyHeight - FOLGA);
+        if (!state.dirXOut) state.cavityXDepth = Math.min(state.cavityXDepth, state.polyWidth / 2 - FOLGA);
+    }
+    if (cavidadesSeCruzam(state)) state.cavityXWidth = state.polyWidth - 2 * state.cavityXDepth - FOLGA;
+}
+
+// Mede de novo o bloco a partir do polígono desenhado, mantendo a proporção das cavidades
+function redividir() {
+    var n = state.dividir ? state.blocos : 1;
+    var w = state.defaults.polyWidth  / (espelhoHorizontal() ? n : 1);
+    var h = state.defaults.polyHeight / (espelhoHorizontal() ? 1 : n);
+    var fx = w / state.polyWidth, fy = h / state.polyHeight;
+    state.polyWidth  = w; state.cavityXWidth *= fx; state.cavityXDepth *= fx;
+    state.polyHeight = h; state.cavityYWidth *= fy; state.cavityYDepth *= fy;
+}
+
+function generateGeometry(W, H, CW_X, CW_Y, D_X, D_Y, mode, outX, outY, semCavidade) {
     var hw = W / 2, hh = H / 2, h_cw_x = CW_X / 2, h_cw_y = CW_Y / 2;
     var basePoints = [{x: hw, y: hh}, {x: -hw, y: hh}, {x: -hw, y: -hh}, {x: hw, y: -hh}];
     var finalPoints = [];
@@ -88,6 +158,7 @@ function generateGeometry(W, H, CW_X, CW_Y, D_X, D_Y, mode, outX, outY) {
         finalPoints.push(p1);
         if (mode === 1 && (i === 0 || i === 2)) continue;
         if (mode === 2 && (i === 1 || i === 3)) continue;
+        if (semCavidade[i]) continue;
 
         if (Math.abs(p1.y - p2.y) < 1e-4) {
             var yEdge = p1.y, xMid = (p1.x + p2.x) / 2;
@@ -114,68 +185,145 @@ function generateGeometry(W, H, CW_X, CW_Y, D_X, D_Y, mode, outX, outY) {
     return finalPoints;
 }
 
-function desenharPreview() {
-    if (state.previewCmd) {
-        UndoRedoHandler.getInstance().undo();
-        state.previewCmd = null;
+// Contorno de cada bloco, em metros a partir do centro do polígono original.
+// O bloco é simétrico: espelhar pela parede comum equivale a deslocá-lo.
+function gerarBlocos() {
+    var horizontal = espelhoHorizontal();
+    var sentido = (state.lado === 0 || state.lado === 2) ? 1 : -1;
+    var passo = horizontal ? state.polyWidth : state.polyHeight;
+    if (state.cavidadeJuncao) {
+        // Cavidade para fora: os blocos se encostam pelas saliências
+        if (horizontal && temCavidadeX(state.cavityMode) && state.dirXOut) passo += 2 * state.cavityXDepth;
+        if (!horizontal && temCavidadeY(state.cavityMode) && state.dirYOut) passo += 2 * state.cavityYDepth;
     }
-
-    var layer = MainApplication.getLayerManager().getEditLayer();
-    if (!layer || !state.centerLatLon) return;
-
-    var erros = validarGeometria(
-        state.polyWidth, state.polyHeight,
-        state.cavityXWidth, state.cavityYWidth,
-        state.cavityXDepth, state.cavityYDepth,
-        state.cavityMode
-    );
-    if (erros.length > 0) {
-        new Notification("<html>Geometria inválida:<br>" + erros.join("<br>") + "</html>")
-            .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
-        return;
-    }
-
-    try {
-        var points = generateGeometry(
+    var inicio = state.dividir ? -(state.blocos - 1) / 2 : 0;
+    var blocos = [];
+    for (var b = 0; b < state.blocos; b++) {
+        // Lados na ordem de generateGeometry: 0 cima, 1 esquerda, 2 baixo, 3 direita
+        var semCavidade = [false, false, false, false];
+        if (!state.cavidadeJuncao) {
+            var frente = horizontal ? (sentido > 0 ? 3 : 1) : (sentido > 0 ? 0 : 2);
+            if (b < state.blocos - 1) semCavidade[frente] = true;
+            if (b > 0) semCavidade[(frente + 2) % 4] = true;
+        }
+        var desloc = (inicio + b) * passo * sentido;
+        blocos.push(generateGeometry(
             state.polyWidth, state.polyHeight,
             state.cavityXWidth, state.cavityYWidth,
             state.cavityXDepth, state.cavityYDepth,
-            state.cavityMode, state.dirXOut, state.dirYOut
-        );
+            state.cavityMode, state.dirXOut, state.dirYOut, semCavidade
+        ).map(function(p) {
+            return { x: p.x + (horizontal ? desloc : 0), y: p.y + (horizontal ? 0 : desloc) };
+        }));
+    }
+    return blocos;
+}
 
-        var cmds = new ArrayList(), nodes = new ArrayList();
+// Desfaz a prévia só quando ela é o último comando, para nunca desfazer uma edição do usuário
+function retirarPreview() {
+    if (!state.previewCmd) return true;
+    var cmds = UndoRedoHandler.getInstance().getUndoCommands();
+    if (!cmds.contains(state.previewCmd)) {
+        state.previewCmd = null;   // o usuário já desfez com Ctrl+Z
+        return true;
+    }
+    if (!cmds.get(cmds.size() - 1).equals(state.previewCmd)) return false;
+    UndoRedoHandler.getInstance().undo();
+    state.previewCmd = null;
+    return true;
+}
 
-        for (var i = 0; i < points.length; i++) {
-            var p = points[i];
+function desenharPreview() {
+    if (!MainApplication.getLayerManager().containsLayer(state.layer)) {
+        avisar(["A camada do polígono foi fechada."], "warningIcon");
+        return false;
+    }
+    if (!retirarPreview()) {
+        avisar(["Há edições feitas depois da edificação.", "Desfaça-as (Ctrl+Z) para continuar ajustando."], "warningIcon");
+        return false;
+    }
+    if (!state.poly.isUsable()) {
+        avisar(["O polígono original não existe mais."], "warningIcon");
+        return false;
+    }
+
+    try {
+        var ds = state.layer.data;
+        var cmds = new ArrayList(), pontos = [], usados = [];
+
+        // Pontos iguais viram um único nó: é o que liga os blocos vizinhos
+        var obterNo = function(p) {
+            for (var i = 0; i < pontos.length; i++) {
+                if (Math.hypot(pontos[i].x - p.x, pontos[i].y - p.y) < 1e-4) return pontos[i].no;
+            }
             var rot = rotatePoint(p.x, p.y, state.anglePoly);
-            var newLon = state.centerLatLon.lon() + (rot.x / state.m_per_deg_lon);
-            var newLat = state.centerLatLon.lat() + (rot.y / state.m_per_deg_lat);
+            var lon = state.centerLatLon.lon() + (rot.x / state.m_per_deg_lon);
+            var lat = state.centerLatLon.lat() + (rot.y / state.m_per_deg_lat);
+            if (isNaN(lat) || isNaN(lon)) throw "Coordenada inválida";
 
-            if (isNaN(newLat) || isNaN(newLon)) throw "Coordenada inválida";
+            // Canto que não saiu do lugar: mantém o nó original (e a ligação com os vizinhos)
+            var no = state.nosOriginais.find(function(n) {
+                return usados.indexOf(n) < 0 && Math.hypot(
+                    (n.lon() - lon) * state.m_per_deg_lon,
+                    (n.lat() - lat) * state.m_per_deg_lat) < TOL_NO;
+            });
+            if (no) {
+                usados.push(no);
+            } else {
+                no = new Node(new LatLon(lat, lon));
+                cmds.add(new AddCommand(ds, no));
+            }
+            pontos.push({ x: p.x, y: p.y, no: no });
+            return no;
+        };
 
-            var n = new Node(new LatLon(newLat, newLon));
-            cmds.add(new AddCommand(layer.data, n));
-            nodes.add(n);
-        }
+        var ways = [];
+        gerarBlocos().forEach(function(contorno, b) {
+            var nodes = new ArrayList();
+            contorno.forEach(function(p) { nodes.add(obterNo(p)); });
+            nodes.add(nodes.get(0));
+            if (b === 0) {
+                // O primeiro bloco é o próprio polígono: mantém histórico, etiquetas e relações
+                cmds.add(new ChangeNodesCommand(state.poly, nodes));
+                ways.push(state.poly);
+                return;
+            }
+            var way = new Way();
+            way.setNodes(nodes);
+            var it = state.poly.getKeys().entrySet().iterator();
+            while (it.hasNext()) {
+                var e = it.next();
+                if (TAGS_UNICAS.indexOf(String(e.getKey())) < 0) way.put(e.getKey(), e.getValue());
+            }
+            cmds.add(new AddCommand(ds, way));
+            ways.push(way);
+        });
 
-        var way = new Way();
-        var wayNodes = new ArrayList(nodes);
-        wayNodes.add(nodes.get(0));
-        way.setNodes(wayNodes);
+        // Sobras: só nós sem etiquetas e que ninguém mais usa
+        var sobras = new ArrayList();
+        state.nosOriginais.forEach(function(n) {
+            if (usados.indexOf(n) < 0 && !n.isTagged() && n.getReferrers().size() === 1) sobras.add(n);
+        });
+        if (!sobras.isEmpty()) cmds.add(new DeleteCommand(sobras));
 
-        for (var k in state.referenceTags) {
-            way.put(k, state.referenceTags[k]);
-        }
-
-        cmds.add(new AddCommand(layer.data, way));
-        state.previewCmd = new SequenceCommand("Modulado H", cmds);
-        UndoRedoHandler.getInstance().add(state.previewCmd);
-        layer.invalidate();
-
+        var cmd = new SequenceCommand("Edificação tipo H", cmds);
+        UndoRedoHandler.getInstance().add(cmd);
+        state.previewCmd = cmd;
+        state.ways = ways;
+        state.layer.invalidate();
+        return true;
     } catch (e) {
         java.lang.System.err.println("Erro no preview: " + e);
-        new Notification("Erro na geometria.").setIcon(UIManager.getIcon("OptionPane.errorIcon")).show();
+        avisar(["Erro na geometria."], "errorIcon");
+        return false;
     }
+}
+
+function girar90(sinal) {
+    state.anglePoly += sinal * Math.PI / 2;
+    var w = state.polyWidth;
+    state.polyWidth = state.polyHeight;
+    state.polyHeight = w;
 }
 
 // FUNÇÃO PRINCIPAL
@@ -193,8 +341,8 @@ function main() {
     }
 
     var poly = sel.next();
-    if (!poly.isClosed() || poly.getNodesCount() < 4) {
-        new Notification("Não é um polígono válido.").setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
+    if (!poly.isClosed() || poly.getNodesCount() < 5) {
+        new Notification("Selecione um polígono fechado com 4 nós ou mais.").setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
         return;
     }
 
@@ -214,47 +362,62 @@ function main() {
     var dy2 = (c3.lat() - c2.lat()) * state.m_per_deg_lat;
     state.polyHeight = Math.hypot(dx2, dy2);
 
-    if (state.polyWidth < 0.1 || state.polyHeight < 0.1) {
-        new Notification("Polígono muito pequeno.").show();
-        return;
-    }
-
     var sumLat = 0, sumLon = 0, count = ns.size() - 1;
     for (var i = 0; i < count; i++) {
         sumLat += ns.get(i).getCoor().lat();
         sumLon += ns.get(i).getCoor().lon();
+        state.nosOriginais.push(ns.get(i));
     }
     state.centerLatLon = new LatLon(sumLat / count, sumLon / count);
     state.anglePoly = Math.atan2(dy1, dx1);
 
+    // Mais de 4 nós: usa o retângulo envolvente, alinhado ao lado mais longo
+    if (count > 4) {
+        var pts = state.nosOriginais.map(function(n) {
+            return { x: (n.lon() - state.centerLatLon.lon()) * state.m_per_deg_lon,
+                     y: (n.lat() - state.centerLatLon.lat()) * state.m_per_deg_lat };
+        });
+        var maior = 0;
+        pts.forEach(function(p, i) {
+            var q = pts[(i + 1) % count], d = Math.hypot(q.x - p.x, q.y - p.y);
+            if (d > maior) { maior = d; state.anglePoly = Math.atan2(q.y - p.y, q.x - p.x); }
+        });
+        var giradas = pts.map(function(p) { return rotatePoint(p.x, p.y, -state.anglePoly); });
+        var xs = giradas.map(function(p) { return p.x; }), ys = giradas.map(function(p) { return p.y; });
+        var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
+        var y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
+        state.polyWidth = x1 - x0;
+        state.polyHeight = y1 - y0;
+        var meio = rotatePoint((x0 + x1) / 2, (y0 + y1) / 2, state.anglePoly);
+        state.centerLatLon = new LatLon(
+            state.centerLatLon.lat() + meio.y / state.m_per_deg_lat,
+            state.centerLatLon.lon() + meio.x / state.m_per_deg_lon);
+    }
+
+    if (state.polyWidth < 0.5 || state.polyHeight < 0.5) {
+        avisar(["Polígono muito pequeno."], "warningIcon");
+        return;
+    }
+
+    // "Largura" é sempre o lado mais horizontal na tela, para direita/esquerda/cima/baixo
+    // valerem seja qual for o primeiro nó do polígono
+    while (state.anglePoly >   Math.PI / 4 + 1e-6) girar90(-1);
+    while (state.anglePoly <= -Math.PI / 4 - 1e-6) girar90(1);
+
     state.defaults = {
-        w: state.polyWidth, h: state.polyHeight,
-        cwx: state.polyWidth  / 3,
-        cwy: state.polyHeight / 3,
-        dx:  state.polyWidth  / 10,
-        dy:  state.polyHeight / 10
+        polyWidth:    state.polyWidth,
+        polyHeight:   state.polyHeight,
+        cavityXWidth: state.polyWidth  / 3,
+        cavityYWidth: state.polyHeight / 3,
+        cavityXDepth: state.polyWidth  / 10,
+        cavityYDepth: state.polyHeight / 10
     };
+    Object.assign(state, state.defaults);
 
-    state.cavityXWidth = state.defaults.cwx;
-    state.cavityYWidth = state.defaults.cwy;
-    state.cavityXDepth = state.defaults.dx;
-    state.cavityYDepth = state.defaults.dy;
-
-    var keys = poly.getKeys();
-    state.referenceTags = {};
-    var it = keys.entrySet().iterator();
-    while (it.hasNext()) {
-        var e = it.next();
-        state.referenceTags[e.getKey()] = e.getValue();
-    }
-
-    var delList = new ArrayList();
-    delList.add(poly);
-    for (var i = 0; i < ns.size(); i++) {
-        if (ns.get(i).getParentWays().size() === 1) delList.add(ns.get(i));
-    }
-    state.deleteCmdRef = new DeleteCommand(delList);
-    UndoRedoHandler.getInstance().add(state.deleteCmdRef);
+    state.layer = layer;
+    state.poly = poly;
+    if (!desenharPreview()) return;
+    layer.data.clearSelection(poly);   // sem o destaque da seleção sobre a prévia
 
     // ── UI ───────────────────────────────────────
     var dialog = new JDialog(MainApplication.getMainFrame(), "Modulador de Edifício Tipo H", false);
@@ -273,16 +436,48 @@ function main() {
         state.labels.dy.setText( "Profundidade Y: "      + fmt(state.cavityYDepth) + " m");
     };
 
-    var getMaxForKey = function(stateKey) {
-        switch (stateKey) {
-            case "polyWidth":    return Infinity;
-            case "polyHeight":   return Infinity;
-            case "cavityXWidth": return state.polyWidth  - 0.01;
-            case "cavityYWidth": return state.polyHeight - 0.01;
-            case "cavityXDepth": return (state.polyWidth  / 2) - 0.01;
-            case "cavityYDepth": return (state.polyHeight / 2) - 0.01;
-            default:             return Infinity;
+    // Aplica uma mudança; se a geometria ficar inválida, volta tudo como estava
+    var aplicar = function(mudanca) {
+        var antes = {};
+        MEDIDAS.forEach(function(k) { antes[k] = state[k]; });
+        mudanca();
+        var erros = validarGeometria(state);
+        if (erros.length > 0) {
+            Object.assign(state, antes);
+            avisar(["Limite atingido:"].concat(erros), "warningIcon");
+            return;
         }
+        updateLabels();
+        desenharPreview();
+    };
+
+    // Mudança de opção (modo, direção, blocos): as cavidades se adaptam
+    var aplicarOpcao = function(prop, valor) {
+        var anterior = state[prop];
+        if (anterior === valor) return true;
+        var antes = {};
+        MEDIDAS.forEach(function(k) { antes[k] = state[k]; });
+        state[prop] = valor;
+        if (prop === "dividir" || (state.dividir && (prop === "blocos" || prop === "lado"))) redividir();
+        ajustarCavidades();
+        var erros = validarGeometria(state);
+        if (erros.length > 0) {
+            Object.assign(state, antes);
+            state[prop] = anterior;
+            avisar(["Não cabe neste polígono:"].concat(erros), "warningIcon");
+        }
+        updateLabels();
+        updateEnableStates();
+        if (erros.length === 0) desenharPreview();
+        return erros.length === 0;
+    };
+
+    var icone = function(nome) {
+        try { return ImageProvider.get("", nome, ImageSizes.SMALLICON); } catch(e) { return null; }
+    };
+    var ajustarBotao = function(b) {
+        var d = b.getPreferredSize();
+        b.setPreferredSize(new Dimension(d.width + 6, Math.max(30, d.height)));
     };
 
     state.step = 0.5;
@@ -294,49 +489,21 @@ function main() {
         var bPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
 
         var btnMinus = new JButton("-" + state.step.toFixed(1));
-        btnMinus.setPreferredSize(new Dimension(58, 24));
+        btnMinus.setMargin(new Insets(2, 4, 2, 4));
+        btnMinus.setPreferredSize(new Dimension(58, 26));
         btnMinus.addActionListener(new ActionListener({
             actionPerformed: function() {
-                state[stateKey] = Math.max(0.01, state[stateKey] - state.step);
-                updateLabels();
-                desenharPreview();
+                var novo = Math.max(MEDIDA_MIN, state[stateKey] - state.step);
+                if (novo < state[stateKey]) aplicar(function() { state[stateKey] = novo; });
             }
         }));
 
         var btnPlus = new JButton("+" + state.step.toFixed(1));
-        btnPlus.setPreferredSize(new Dimension(58, 24));
+        btnPlus.setMargin(new Insets(2, 4, 2, 4));
+        btnPlus.setPreferredSize(new Dimension(58, 26));
         btnPlus.addActionListener(new ActionListener({
             actionPerformed: function() {
-                var novoValor = state[stateKey] + state.step;
-                var maxVal = getMaxForKey(stateKey);
-                if (state[stateKey] >= maxVal) return;
-
-                var estadoTeste = {
-                    polyWidth:    state.polyWidth,
-                    polyHeight:   state.polyHeight,
-                    cavityXWidth: state.cavityXWidth,
-                    cavityYWidth: state.cavityYWidth,
-                    cavityXDepth: state.cavityXDepth,
-                    cavityYDepth: state.cavityYDepth
-                };
-                estadoTeste[stateKey] = novoValor;
-
-                var erros = validarGeometria(
-                    estadoTeste.polyWidth,  estadoTeste.polyHeight,
-                    estadoTeste.cavityXWidth, estadoTeste.cavityYWidth,
-                    estadoTeste.cavityXDepth, estadoTeste.cavityYDepth,
-                    state.cavityMode
-                );
-
-                if (erros.length > 0) {
-                    new Notification("<html>Limite atingido:<br>" + erros.join("<br>") + "</html>")
-                        .setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
-                    return;
-                }
-
-                state[stateKey] = novoValor;
-                updateLabels();
-                desenharPreview();
+                aplicar(function() { state[stateKey] += state.step; });
             }
         }));
 
@@ -378,15 +545,15 @@ function main() {
     pCount.setLayout(new BoxLayout(pCount, BoxLayout.Y_AXIS));
     pCount.setBorder(BorderFactory.createTitledBorder("Configuração de Cavidades"));
     var groupCount = new ButtonGroup();
+    var rbModos = [];
     ["4 Cavidades", "Lados (Direita/Esquerda)", "Topo/Fundo"].forEach(function(m, i) {
         var rb = new JRadioButton(m, i === 0);
         rb.addActionListener(new ActionListener({
             actionPerformed: function() {
-                state.cavityMode = i;
-                updateEnableStates();
-                desenharPreview();
+                if (!aplicarOpcao("cavityMode", i)) rbModos[state.cavityMode].setSelected(true);
             }
         }));
+        rbModos.push(rb);
         groupCount.add(rb);
         pCount.add(rb);
     });
@@ -395,6 +562,48 @@ function main() {
     pTopRow.add(pStep,  BorderLayout.WEST);
     pTopRow.add(pCount, BorderLayout.CENTER);
     mainPanel.add(pTopRow);
+
+    // ── Espelho ──
+    var pEsp = new JPanel();
+    pEsp.setLayout(new BoxLayout(pEsp, BoxLayout.Y_AXIS));
+    pEsp.setBorder(BorderFactory.createTitledBorder("Espelhar (nós compartilhados)"));
+
+    var spBlocos = new JSpinner(new SpinnerNumberModel(1, 1, 20, 1));
+    var cbLado = new JComboBox();
+    LADOS.forEach(function(l) { cbLado.addItem(l); });
+    var ckJuncao = new JCheckBox("Cavidade entre os blocos  ", true);
+    ckJuncao.setToolTipText("Desmarcado, a parede compartilhada fica reta, sem cavidade");
+    var ckDividir = new JCheckBox("Dividir o polígono desenhado  ", false);
+    ckDividir.setToolTipText("Marcado, o polígono desenhado é o conjunto inteiro; desmarcado, é um bloco só");
+    var lbLado = new JLabel("  Lado:");
+
+    spBlocos.addChangeListener(new ChangeListener({
+        stateChanged: function() {
+            if (!aplicarOpcao("blocos", Number(spBlocos.getValue()))) spBlocos.setValue(state.blocos);
+        }
+    }));
+    cbLado.addActionListener(new ActionListener({
+        actionPerformed: function() {
+            if (!aplicarOpcao("lado", cbLado.getSelectedIndex())) cbLado.setSelectedIndex(state.lado);
+        }
+    }));
+    ckJuncao.addActionListener(new ActionListener({
+        actionPerformed: function() {
+            if (!aplicarOpcao("cavidadeJuncao", ckJuncao.isSelected())) ckJuncao.setSelected(state.cavidadeJuncao);
+        }
+    }));
+    ckDividir.addActionListener(new ActionListener({
+        actionPerformed: function() {
+            if (!aplicarOpcao("dividir", ckDividir.isSelected())) ckDividir.setSelected(state.dividir);
+        }
+    }));
+
+    [[new JLabel("Blocos:"), spBlocos, lbLado, cbLado], [ckJuncao], [ckDividir]].forEach(function(linha) {
+        var p = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 1));
+        linha.forEach(function(c) { p.add(c); });
+        pEsp.add(p);
+    });
+    mainPanel.add(pEsp);
 
     var pDim = new JPanel();
     pDim.setLayout(new BoxLayout(pDim, BoxLayout.Y_AXIS));
@@ -407,13 +616,14 @@ function main() {
         var p = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 0));
         var g = new ButtonGroup();
         var r1 = new JRadioButton("Dentro", true);
-        r1.addActionListener(new ActionListener({
-            actionPerformed: function() { state[stateProp] = false; desenharPreview(); }
-        }));
         var r2 = new JRadioButton("Fora", false);
-        r2.addActionListener(new ActionListener({
-            actionPerformed: function() { state[stateProp] = true; desenharPreview(); }
-        }));
+        [r1, r2].forEach(function(r, i) {
+            r.addActionListener(new ActionListener({
+                actionPerformed: function() {
+                    if (!aplicarOpcao(stateProp, i === 1)) (state[stateProp] ? r2 : r1).setSelected(true);
+                }
+            }));
+        });
         g.add(r1); g.add(r2);
         p.add(new JLabel("Direção: "));
         p.add(r1); p.add(r2);
@@ -455,48 +665,44 @@ function main() {
     }
 
     function updateEnableStates() {
-        var ex = (state.cavityMode === 0 || state.cavityMode === 1);
-        var ey = (state.cavityMode === 0 || state.cavityMode === 2);
-        setPanelEnabled(pSide, ex);
-        setPanelEnabled(pTop,  ey);
+        setPanelEnabled(pSide, temCavidadeX(state.cavityMode));
+        setPanelEnabled(pTop,  temCavidadeY(state.cavityMode));
+        var varios = state.blocos > 1;
+        lbLado.setEnabled(varios);
+        cbLado.setEnabled(varios);
+        ckDividir.setEnabled(varios);
+        ckJuncao.setEnabled(varios && (espelhoHorizontal() ? temCavidadeX : temCavidadeY)(state.cavityMode));
+        pDim.getBorder().setTitle(varios ? "Dimensões de cada bloco" : "Dimensões Totais");
+        pDim.repaint();
     }
 
     var pBottom = new JPanel();
     pBottom.setLayout(new BoxLayout(pBottom, BoxLayout.Y_AXIS));
 
-    // Arredonda para o múltiplo de 0,5 mais próximo
-    var arredondar05 = function(v) { return Math.round(v * 2) / 2; };
+    // Arredonda para o múltiplo de 0,5 mais próximo (nunca zero)
+    var arredondar05 = function(v) { return Math.max(0.5, Math.round(v * 2) / 2); };
 
     var pReset = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 4));
 
     var btnArredondar = new JButton("Arredondar para 0,5");
-    btnArredondar.setIcon(UIManager.getIcon("FileView.fileIcon"));
+    btnArredondar.setIcon(icone("dialogs/refresh"));
     btnArredondar.addActionListener(new ActionListener({
         actionPerformed: function() {
-            state.polyWidth    = arredondar05(state.polyWidth);
-            state.polyHeight   = arredondar05(state.polyHeight);
-            state.cavityXWidth = arredondar05(state.cavityXWidth);
-            state.cavityYWidth = arredondar05(state.cavityYWidth);
-            state.cavityXDepth = arredondar05(state.cavityXDepth);
-            state.cavityYDepth = arredondar05(state.cavityYDepth);
-            updateLabels();
-            desenharPreview();
+            aplicar(function() {
+                MEDIDAS.forEach(function(k) { state[k] = arredondar05(state[k]); });
+            });
         }
     }));
 
     var btnReset = new JButton("Resetar Configurações");
-    btnReset.setIcon(UIManager.getIcon("FileView.fileIcon"));
+    btnReset.setIcon(icone("undo"));
     btnReset.addActionListener(new ActionListener({
         actionPerformed: function() {
-            state.polyWidth    = state.defaults.w;
-            state.polyHeight   = state.defaults.h;
-            state.cavityXWidth = state.defaults.cwx;
-            state.cavityYWidth = state.defaults.cwy;
-            state.cavityXDepth = state.defaults.dx;
-            state.cavityYDepth = state.defaults.dy;
-            updateLabels();
-            desenharPreview();
-            new Notification("Dimensões restauradas.").setIcon(UIManager.getIcon("OptionPane.informationIcon")).show();
+            aplicar(function() {
+                Object.assign(state, state.defaults);
+                redividir();
+                ajustarCavidades();
+            });
         }
     }));
     pReset.add(btnArredondar);
@@ -509,15 +715,14 @@ function main() {
     var windowAdapter = null;
 
     var cancelar = function() {
-        if (state.previewCmd) {
-            UndoRedoHandler.getInstance().undo();
-            state.previewCmd = null;
+        if (retirarPreview()) {
+            if (MainApplication.getLayerManager().containsLayer(state.layer) && state.poly.isUsable()) {
+                state.layer.data.setSelected(state.poly);
+            }
+            avisar(["Cancelado."], "warningIcon");
+        } else {
+            avisar(["A edificação foi mantida: há edições feitas depois dela.", "Use Ctrl+Z para desfazer."], "warningIcon");
         }
-        if (state.deleteCmdRef) {
-            UndoRedoHandler.getInstance().undo();
-            state.deleteCmdRef = null;
-        }
-        new Notification("Cancelado.").setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
     };
 
     var cleanup = function() {
@@ -525,7 +730,7 @@ function main() {
         isCleanedUp = true;
 
         if (!confirmed) {
-            cancelar();
+            try { cancelar(); } catch(e) {}
         }
 
         if (dialog) {
@@ -560,17 +765,25 @@ function main() {
     globalThis.scriptCleanup = cleanup;
 
     var btnOk = new JButton("Confirmar");
-    btnOk.setIcon(UIManager.getIcon("OptionPane.okIcon"));
+    btnOk.setIcon(icone("ok"));
     btnOk.addActionListener(new ActionListener({
         actionPerformed: function() {
             confirmed = true;
-            new Notification("Polígono criado com sucesso.").setIcon(UIManager.getIcon("OptionPane.informationIcon")).show();
+            var existe = state.previewCmd && UndoRedoHandler.getInstance().getUndoCommands().contains(state.previewCmd);
+            if (existe) {
+                var lista = new ArrayList();
+                state.ways.forEach(function(w) { if (w.isUsable()) lista.add(w); });
+                state.layer.data.setSelected(lista);
+                avisar([state.blocos > 1 ? state.blocos + " blocos criados com nós compartilhados." : "Polígono criado com sucesso."], "informationIcon");
+            } else {
+                avisar(["Nada foi criado: a edificação foi desfeita."], "warningIcon");
+            }
             cleanup();
         }
     }));
 
     var btnCancel = new JButton("Cancelar");
-    btnCancel.setIcon(UIManager.getIcon("OptionPane.noIcon"));
+    btnCancel.setIcon(icone("cancel"));
     btnCancel.addActionListener(new ActionListener({
         actionPerformed: function() {
             cleanup();
@@ -592,15 +805,16 @@ function main() {
     pBottom.add(pReset);
     pBottom.add(pFinal);
 
+    [btnArredondar, btnReset, btnOk, btnCancel].forEach(ajustarBotao);
+
     updateLabels();
     updateEnableStates();
-    desenharPreview();
 
     dialog.add(mainPanel, BorderLayout.CENTER);
     dialog.add(pBottom, BorderLayout.SOUTH);
 
     dialog.pack();
-    dialog.setSize(new Dimension(375, dialog.getPreferredSize().height + 20));
+    dialog.setSize(new Dimension(Math.max(375, dialog.getPreferredSize().width), dialog.getPreferredSize().height + 20));
     dialog.setLocationRelativeTo(MainApplication.getMainFrame());
     dialog.setVisible(true);
 }

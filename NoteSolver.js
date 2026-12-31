@@ -29,11 +29,16 @@
     const Font                 = Java.type("java.awt.Font");
     const Integer              = Java.type("java.lang.Integer");
     const JCheckBox            = Java.type("javax.swing.JCheckBox");
-    const ChangesetCache       = Java.type("org.openstreetmap.josm.data.osm.ChangesetCache");
-    const ChangesetCacheListener = Java.type("org.openstreetmap.josm.data.osm.ChangesetCacheListener");
+    const UploadAction         = Java.type("org.openstreetmap.josm.actions.UploadAction");
+    const UploadHook           = Java.type("org.openstreetmap.josm.actions.upload.UploadHook");
+    const UploadNotesTask      = Java.type("org.openstreetmap.josm.actions.upload.UploadNotesTask");
+    const UploadDialog         = Java.type("org.openstreetmap.josm.gui.io.UploadDialog");
+    const AsyncUploadTask      = Java.type("org.openstreetmap.josm.gui.io.AsynchronousUploadPrimitivesTask");
+    const PleaseWaitProgressMonitor = Java.type("org.openstreetmap.josm.gui.progress.swing.PleaseWaitProgressMonitor");
+    const OsmDataLayer         = Java.type("org.openstreetmap.josm.gui.layer.OsmDataLayer");
+    const Thread               = Java.type("java.lang.Thread");
     
     // Classes utilitárias thread-safe do Java
-    const ConcurrentHashMap    = Java.type("java.util.concurrent.ConcurrentHashMap");
     const AtomicBoolean        = Java.type("java.util.concurrent.atomic.AtomicBoolean");
 
     const MapViewPaintable     = org.openstreetmap.josm.gui.layer.MapViewPaintable;
@@ -54,10 +59,9 @@
     let listBorder = null;
     const COR_DESTAQUE = new Color(114, 86, 39); // Laranja
 
-    // Dicionário thread-safe do Java para isolar o ChangesetCache
-    const activeUploadChangesets = new ConcurrentHashMap();
-    const triggerProcessamento = new AtomicBoolean(false);
-    let pendingChangesetId = null;
+    const MAX_TAG = 255;            // limite de caracteres de uma tag no OSM
+    let pendingUpload = null;       // envio confirmado na janela e ainda não concluído
+    const resolvedByChangeset = {}; // changeset -> IDs já resolvidos nele (changeset reutilizado)
 
     // --- Lógica de Destaque no Painel Lateral ---
     const encontrarNotesJList = function() {
@@ -76,8 +80,8 @@
                 }
                 return null;
             };
-            const notesDialog = buscarRecursivo(map, "NotesDialog");
-            return notesDialog ? buscarRecursivo(notesDialog, "JList") : null;
+            // Direto no painel de notas: funciona também quando ele está oculto
+            return buscarRecursivo(map.noteDialog, "JList");
         } catch(e) { return null; }
     };
 
@@ -92,8 +96,10 @@
     };
 
     const instalarRendererDestaque = function() {
-        notesJList = encontrarNotesJList();
-        if (!notesJList) return;
+        // O painel é recriado quando todas as camadas são removidas: usar sempre a lista atual
+        const lista = encontrarNotesJList();
+        if (!lista || (notesJList && notesJList.equals(lista))) return;
+        notesJList = lista;
         rendererOriginal = notesJList.getCellRenderer();
         const DefaultListCellRenderer = Java.extend(Java.type("javax.swing.DefaultListCellRenderer"));
         const customRenderer = new DefaultListCellRenderer({
@@ -112,46 +118,97 @@
         notesJList.setCellRenderer(customRenderer);
     };
 
-    // Captura Segura de Changeset via ChangesetCache
-    const changesetCacheListener = new (Java.extend(ChangesetCacheListener, {
-        changesetCacheUpdated: function(event) {
-            try {
-				// 1. Rastreia guardando a String do ID
-                const added = event.getAddedChangesets().iterator();
-                while (added.hasNext()) {
-                    let cs = added.next();
-                    if (cs.isOpen()) {
-                        activeUploadChangesets.put(String(cs.getId()), true);
-                    }
-                }
+    // --- Acompanhamento do envio ---
+    // Tudo aqui roda na thread da interface: o GraalJS não permite duas threads no script ao mesmo tempo.
+    const aviso = function(msg) {
+        new Notification(msg).setIcon(JOptionPane.WARNING_MESSAGE).show();
+    };
 
-                // 2. Verifica se a String do ID existe no objeto e limpa
-				const updated = event.getUpdatedChangesets().iterator();
-                while (updated.hasNext()) {
-                    let cs = updated.next();
-                    let csIdStr = String(cs.getId());
-                    if (!cs.isOpen() && activeUploadChangesets.containsKey(csIdStr)) {
-                        activeUploadChangesets.remove(csIdStr);
-                        pendingChangesetId = csIdStr;
-                        triggerProcessamento.set(true);
-                    }
+    // Junta IDs sem repetir e sem passar do limite da tag
+    const juntarIds = function(atual, ids) {
+        const todos = String(atual || "").split(";").map(function(v) { return v.trim(); })
+            .filter(function(v) { return v; });
+        ids.forEach(function(id) { if (todos.indexOf(String(id)) < 0) todos.push(String(id)); });
+        let texto = "";
+        for (let i = 0; i < todos.length; i++) {
+            const novo = texto ? texto + ";" + todos[i] : todos[i];
+            if (novo.length > MAX_TAG) break;
+            texto = novo;
+        }
+        return texto;
+    };
+
+    // Chamado pelo JOSM quando o usuário confirma a janela de envio, logo antes de enviar
+    const uploadHook = new (Java.extend(UploadHook, {
+        checkUpload: function(apiData) {
+            try {
+                // Já há um envio em andamento: o JOSM vai recusar este
+                if (AsyncUploadTask.getCurrentAsynchronousUploadTask().isPresent()) return true;
+                pendingUpload = null;
+                if (rememberedNotes.length === 0) return true;
+
+                const objetos = [];
+                const it = apiData.getPrimitives().iterator();
+                while (it.hasNext()) {
+                    const p = it.next();
+                    objetos.push({ p: p, versao: p.getVersion(), changeset: p.getChangesetId() });
                 }
+                const envio = {
+                    notas: rememberedNotes.slice(),
+                    objetos: objetos,
+                    changesetEscolhido: UploadDialog.getUploadDialog().getChangeset().getId(),
+                    fim: null
+                };
+                pendingUpload = envio;
+                // O JOSM enfileira o envio após este gancho. Uma tarefa Java vazia logo atrás dele,
+                // na mesma fila, indica o fim sem executar JavaScript em outra thread.
+                SwingUtilities.invokeLater(function() {
+                    envio.fim = MainApplication.worker.submit(new Thread());
+                });
             } catch (e) {
-                java.lang.System.err.println("Erro no ChangesetCacheListener: " + e);
+                pendingUpload = null;
+                java.lang.System.err.println("Resolver_Notas: erro ao acompanhar o envio: " + e);
+            }
+            return true;
+        },
+        modifyChangesetTags: function(tags) {
+            try {
+                if (!pendingUpload) return;
+                const ids = pendingUpload.notas.map(function(n) { return n.note.getId(); })
+                    .concat(resolvedByChangeset[pendingUpload.changesetEscolhido] || []);
+                tags.put("closed:note", juntarIds(tags.get("closed:note"), ids));
+            } catch (e) {
+                java.lang.System.err.println("Resolver_Notas: erro em closed:note: " + e);
             }
         }
     }))();
 
+    // Devolve o ID do changeset se TODOS os objetos (nós, linhas e relações) chegaram ao servidor; senão, 0
+    const changesetDoEnvio = function(envio) {
+        let id = 0;
+        for (let i = 0; i < envio.objetos.length; i++) {
+            const o = envio.objetos[i];
+            const p = o.p;
+            const aceito = p.getChangesetId() > 0 && (p.getChangesetId() !== o.changeset
+                || p.getVersion() !== o.versao || (p.isDeleted() && !p.isVisible()));
+            if (aceito) {
+                id = Math.max(id, p.getChangesetId());
+            } else if (!(p.isDeleted() && (p.getDataSet() === null || !p.isModified()))) {
+                return 0; // ainda pendente: envio falhou, foi cancelado ou ficou incompleto
+            }
+        }
+        return id;
+    };
+
     // Timer leve do Swing para verificar com segurança a conclusão do upload
     const timerVerificacao = new javax.swing.Timer(500, new (Java.extend(Java.type("java.awt.event.ActionListener"), {
         actionPerformed: function(e) {
-            // Processa fechamento de changeset
-            if (triggerProcessamento.getAndSet(false)) {
-                if (pendingChangesetId && rememberedNotes.length > 0) {
-                    let idToProcess = pendingChangesetId;
-                    pendingChangesetId = null;
-                    processarFechamentoNotas(idToProcess);
-                }
+            // Processa o fim do envio
+            if (pendingUpload && pendingUpload.fim && pendingUpload.fim.isDone()) {
+                const envio = pendingUpload;
+                pendingUpload = null;
+                const id = changesetDoEnvio(envio);
+                if (id > 0) processarFechamentoNotas(id, envio.notas);
             }
             // Processa remoção de camada de notas
             if (noteLayerRemoved.getAndSet(false)) {
@@ -162,14 +219,14 @@
                 if (notesJList) notesJList.repaint();
             }
             // Processa adição de camada de notas
-            if (noteLayerAdded.getAndSet(false) && !notesJList) {
-                instalarRendererDestaque();
-            }
+            if (noteLayerAdded.getAndSet(false)) instalarRendererDestaque();
+            // Camada de dados criada depois da captura também recebe as tags
+            if (dataLayerAdded.getAndSet(false) && rememberedNotes.length > 0) syncTags();
         }
     })));
     timerVerificacao.start();
 
-    const processarFechamentoNotas = function(id) {
+    const processarFechamentoNotas = function(id, notasDoEnvio) {
             const noteLayer = MainApplication.getLayerManager().getNoteLayer();
             if (!noteLayer || rememberedNotes.length === 0) return;
             const nd = noteLayer.getNoteData();
@@ -183,7 +240,11 @@
                 notaAtualPorId[String(n.getId())] = n;
             }
 
-            rememberedNotes.forEach(function(item) {
+            const falhas = [];
+            const resolvidas = resolvedByChangeset[id] || (resolvedByChangeset[id] = []);
+            let alterou = false;
+            // Só as notas que estavam capturadas neste envio e não foram removidas da lista depois
+            notasDoEnvio.filter(function(item) { return rememberedNotes.indexOf(item) >= 0; }).forEach(function(item) {
                 try {
                     const notaIdStr = String(item.note.getId());
                     const notaAtual = notaAtualPorId[notaIdStr] || item.note;
@@ -191,19 +252,28 @@
                     if (notaAtual.getState().toString() !== "CLOSED") {
                         let finalComment = (item.comment ? item.comment + "\n" : "") + "Resolvido com https://www.openstreetmap.org/changeset/" + id;
                         nd.closeNote(notaAtual, finalComment);
+                        alterou = true;
                     }
-                } catch (err) { java.lang.System.err.println("Erro ao fechar nota: " + item.note.getId() + " - " + err); }
+                    resolvidas.push(notaIdStr);
+                    rememberedNotes.splice(rememberedNotes.indexOf(item), 1);
+                } catch (err) {
+                    falhas.push("#" + item.note.getId());
+                    java.lang.System.err.println("Erro ao fechar nota: " + item.note.getId() + " - " + err);
+                }
             });
-            
-            rememberedNotes = [];
+
             syncCapturedIds(); if (updateUI) updateUI(); 
             refreshMap(); 
             syncTags();
             if (notesJList) notesJList.repaint();
 
+            if (falhas.length > 0) {
+                aviso("Não foi possível fechar estas notas, que continuam capturadas: " + falhas.join(", "));
+            }
+            if (!alterou) return;
             try {
-                const UploadNotesAction = Java.type("org.openstreetmap.josm.actions.UploadNotesAction");
-                new UploadNotesAction().actionPerformed(null);
+                // Como o botão do JOSM: envia também notas criadas, comentadas ou fechadas manualmente
+                new UploadNotesTask().uploadNotes(nd, new PleaseWaitProgressMonitor("Enviando notas"));
             } catch (err) { java.lang.System.err.println("Erro Upload: " + err); }
     };
 
@@ -240,26 +310,33 @@
         mv.repaint();
     };
 
+    // Mostra closed:note na janela de envio, seja qual for a camada de dados enviada
+    let comentarioInserido = null; // último comentário posto pelo script, para não apagar o do usuário
     const syncTags = function() {
-        const ds = MainApplication.getLayerManager().getEditDataSet();
-        if (!ds) return;
-        if (rememberedNotes.length > 0) {
-            const ids = rememberedNotes.map(function(n) { return n.note.getId().toString(); }).join(';');
-            ds.addChangeSetTag("closed:note", ids);
-            if (chkInject && chkInject.isSelected()) {
-                ds.addChangeSetTag("comment", "Resolvendo notas, " + ids.replace(/;/g, ", "));
-            }
-        } else {
-            ds.addChangeSetTag("closed:note", null);
-            if (chkInject && chkInject.isSelected()) {
+        const camadas = MainApplication.getLayerManager().getLayersOfType(OsmDataLayer.class);
+        const ids = rememberedNotes.map(function(n) { return n.note.getId().toString(); });
+        const usarComentario = chkInject && chkInject.isSelected();
+        let comentario = null;
+        if (ids.length > 0) {
+            comentario = "Resolvendo notas, " + ids.join(", ");
+            if (comentario.length > MAX_TAG) comentario = "Resolvendo " + ids.length + " notas";
+        }
+        for (let i = 0; i < camadas.size(); i++) {
+            const ds = camadas.get(i).getDataSet();
+            ds.addChangeSetTag("closed:note", ids.length > 0 ? juntarIds("", ids) : null);
+            if (usarComentario && comentario) {
+                ds.addChangeSetTag("comment", comentario);
+            } else if (comentarioInserido && String(ds.getChangeSetTags().get("comment")) === comentarioInserido) {
                 ds.addChangeSetTag("comment", null);
             }
         }
+        comentarioInserido = usarComentario ? comentario : null;
     };
 
     // Flags thread-safe para eventos de camada — consumidas pelo timerVerificacao
     const noteLayerRemoved = new AtomicBoolean(false);
     const noteLayerAdded   = new AtomicBoolean(false);
+    const dataLayerAdded   = new AtomicBoolean(false);
 
     const layerHandler = new (Java.extend(LayerChangeListener, {
         layerRemoving: function(e) {
@@ -268,6 +345,7 @@
         },
         layerAdded: function(e) {
             if (e.getAddedLayer() instanceof NoteLayer) noteLayerAdded.set(true);
+            else if (e.getAddedLayer() instanceof OsmDataLayer) dataLayerAdded.set(true);
         },
         activeLayerChange: function(e) {}, layerOrderChanged: function(e) {}
     }))();
@@ -277,16 +355,21 @@
         if (isCleanedUp) return;
         isCleanedUp = true;
 
-        try {
-            if (timerVerificacao) timerVerificacao.stop();
-            if (notesJList && rendererOriginal) notesJList.setCellRenderer(rendererOriginal);
-            if (layerHandler) MainApplication.getLayerManager().removeLayerChangeListener(layerHandler);
-            if (changesetCacheListener) ChangesetCache.getInstance().removeChangesetCacheListener(changesetCacheListener);
-            const mv = MainApplication.getMap() ? MainApplication.getMap().mapView : null;
-            if (currentPainter && mv) mv.removeTemporaryLayer(currentPainter);
-        } catch(err) {
-            java.lang.System.err.println("Erro Resolver_Notas: " + err);
-        }
+        // Cada passo é independente: a falha de um não impede os demais
+        [
+            function() { timerVerificacao.stop(); },
+            function() { UploadAction.unregisterUploadHook(uploadHook); },
+            function() { MainApplication.getLayerManager().removeLayerChangeListener(layerHandler); },
+            function() { if (notesJList && rendererOriginal) notesJList.setCellRenderer(rendererOriginal); },
+            // Sem o script, estas notas não serão fechadas: não deixar closed:note para o próximo envio
+            function() { rememberedNotes = []; syncTags(); },
+            function() {
+                const mv = MainApplication.getMap() ? MainApplication.getMap().mapView : null;
+                if (currentPainter && mv) mv.removeTemporaryLayer(currentPainter);
+            }
+        ].forEach(function(passo) {
+            try { passo(); } catch(err) { java.lang.System.err.println("Erro Resolver_Notas: " + err); }
+        });
 
         if (dialog) {
             try {
@@ -322,6 +405,7 @@
 
     // --- Inicialização Segura da UI ---
     SwingUtilities.invokeLater(function() {
+        if (isCleanedUp) return;
         dialog = new JDialog(MainApplication.getMainFrame(), "Resolver_Notas", false);
         dialog.setLayout(new BorderLayout(8, 8));
         dialog.setSize(new Dimension(250, 350));
@@ -337,15 +421,17 @@
         const btnAdd = new JButton("Capturar Nota Selecionada");
         btnAdd.setAlignmentX(0.0);
         btnAdd.setMaximumSize(new Dimension(Integer.MAX_VALUE, 30));
+        btnAdd.setPreferredSize(new Dimension(btnAdd.getPreferredSize().width, 30));
 
         chkInject = new JCheckBox("Inserir comentário no changeset 📝", false);
         chkInject.setAlignmentX(0.0); 
-        chkInject.setFont(chkInject.getFont().deriveFont(10.0));
+        chkInject.setFont(chkInject.getFont().deriveFont(Font.PLAIN, 10.0));
         chkInject.setToolTipText("Preenche automaticamente o campo 'comment' do changeset com os IDs das notas");
+        chkInject.addActionListener(function() { syncTags(); });
 
         const chkCustomComment = new JCheckBox("Inserir comentário na nota 🚩", false);
         chkCustomComment.setAlignmentX(0.0);
-        chkCustomComment.setFont(chkCustomComment.getFont().deriveFont(10.0));
+        chkCustomComment.setFont(chkCustomComment.getFont().deriveFont(Font.PLAIN, 10.0));
         chkCustomComment.setToolTipText("Abre uma caixa de texto para adicionar um prefixo personalizado ao fechar a nota");
 
         capturePanel.add(btnAdd);
@@ -408,7 +494,11 @@
                 new Notification("Esta nota já está fechada.").setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
                 return; 
             }
-            if (!rememberedNotes.some(function(n){ return n.note.getId() === selected.getId(); })) {
+            if (selected.getId() <= 0) {
+                aviso("Esta nota ainda não foi enviada ao OSM. Envie-a antes de capturar.");
+                return;
+            }
+            if (!rememberedNotes.some(function(n){ return String(n.note.getId()) === String(selected.getId()); })) {
                 let userComment = null;
                 if (chkCustomComment.isSelected()) {
                     userComment = JOptionPane.showInputDialog(dialog, "Comentário para a nota #" + selected.getId() + ":", "Comentário Personalizado", JOptionPane.PLAIN_MESSAGE);
@@ -423,7 +513,7 @@
 
         instalarRendererDestaque();
         MainApplication.getLayerManager().addLayerChangeListener(layerHandler);
-        ChangesetCache.getInstance().addChangesetCacheListener(changesetCacheListener);
+        UploadAction.registerUploadHook(uploadHook, true);
         windowAdapter = new (Java.extend(WindowAdapter, { windowClosing: function(e) { cleanup(); } }))();
         dialog.addWindowListener(windowAdapter);
         dialog.setVisible(true);

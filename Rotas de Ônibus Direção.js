@@ -1,9 +1,10 @@
 "use strict";
 
-// Edita várias rotas de ônibus ao mesmo tempo, em três blocos na ordem do trabalho:
-//   1. Relações: lista das rotas (tiradas das vias selecionadas no mapa); as linhas marcadas são o alvo.
+// Edita várias rotas ou vários limites ao mesmo tempo, em três blocos na ordem do trabalho:
+//   1. Relações: lista das rotas ou dos limites (tiradas das vias selecionadas no mapa); as linhas marcadas são o alvo.
 //   2. Membros: adiciona/remove as vias selecionadas em todas as relações marcadas.
-//   3. Direção: setas de uma rota no mapa e correção dos roles forward/backward.
+//   3. Rotas: setas de direção no mapa e correção dos roles forward/backward.
+//      Limites: verificação do contorno, com as pontas soltas.
 
 // --- Importações de API ---
 const MainApplication = Java.type("org.openstreetmap.josm.gui.MainApplication");
@@ -19,6 +20,10 @@ const SwingUtilities  = Java.type("javax.swing.SwingUtilities");
 const JOptionPane     = Java.type("javax.swing.JOptionPane");
 const JDialog         = Java.type("javax.swing.JDialog");
 const JButton         = Java.type("javax.swing.JButton");
+const JRadioButton    = Java.type("javax.swing.JRadioButton");
+const ButtonGroup     = Java.type("javax.swing.ButtonGroup");
+const JComboBox       = Java.type("javax.swing.JComboBox");
+const RowFilter       = Java.type("javax.swing.RowFilter");
 const JCheckBox       = Java.type("javax.swing.JCheckBox");
 const JPanel          = Java.type("javax.swing.JPanel");
 const JLabel          = Java.type("javax.swing.JLabel");
@@ -35,6 +40,8 @@ const Color           = Java.type("java.awt.Color");
 const BasicStroke     = Java.type("java.awt.BasicStroke");
 const RenderingHints  = Java.type("java.awt.RenderingHints");
 const BorderLayout    = Java.type("java.awt.BorderLayout");
+const CardLayout      = Java.type("java.awt.CardLayout");
+const FlowLayout      = Java.type("java.awt.FlowLayout");
 const GridLayout      = Java.type("java.awt.GridLayout");
 const AlphaComposite  = Java.type("java.awt.AlphaComposite");
 const Dimension       = Java.type("java.awt.Dimension");
@@ -83,7 +90,17 @@ const nVias = n => plural(n, "via", "vias");
 const nRels = n => plural(n, "relação", "relações");
 const contem = (lista, x) => lista.some(y => y.equals(x));
 const usavel = rel => rel.getDataSet() !== null && rel.isUsable();
+const ehLimite = rel => rel.get("type") === "boundary" ||
+    (rel.get("type") === "multipolygon" && !!rel.get("boundary"));
+const ehRota = rel => TIPOS_ROTA.includes(rel.get("type"));
+// "route: bus", "route: road", "route_master: bus", "boundary: administrative"
+const nomeTipo = rel => {
+    const tipo = rel.get("type");
+    const valor = tipo && rel.get(ehLimite(rel) ? "boundary" : tipo);
+    return tipo ? (valor ? tipo + ": " + valor : tipo) : "?";
+};
 const nomeRel = rel => {
+    if (ehLimite(rel)) return rel.get("name") || "sem nome";
     const ref = rel.get("ref"), nome = rel.get("name") || "sem nome";
     return ref ? ref + " - " + nome : nome;
 };
@@ -163,6 +180,30 @@ function descobrirSentidos(membros) {
     return sentidos;
 }
 
+// Contorno de um limite. Cada ponta de via precisa encontrar outra via do mesmo role; as que sobram
+// são pontas soltas. Sem role conta como outer.
+function verContorno(rel) {
+    const grupos = { outer: new Map(), inner: new Map() };
+    let vias = 0, incompletas = 0;
+    const membros = rel.getMembers();
+    for (let i = 0; i < membros.size(); i++) {
+        const m = membros.get(i);
+        if (!m.isWay()) continue;
+        const grupo = grupos[{ "": "outer", exclave: "outer", enclave: "inner" }[m.getRole()] || m.getRole()];
+        if (!grupo) continue;
+        const via = m.getWay();
+        if (!via.isUsable() || via.getNodesCount() === 0) { incompletas++; continue; }
+        vias++;
+        if (via.isClosed()) continue;
+        [via.firstNode(), via.lastNode()].forEach(no => {
+            const id = no.getUniqueId();
+            if (grupo.has(id)) grupo.delete(id); else grupo.set(id, no); // encontrou par
+        });
+    }
+    return { vias: vias, incompletas: incompletas,
+        pontas: Array.from(grupos.outer.values()).concat(Array.from(grupos.inner.values())) };
+}
+
 globalThis.busRouteTool = {
     dialog: null,
     tabela: null,
@@ -173,6 +214,7 @@ globalThis.busRouteTool = {
     listas: [],             // listas guardadas das outras camadas: {ds, rels}
     vias: [],               // vias selecionadas no mapa
     contagem: new Map(),    // id da relação → {rel, n: quantas das vias selecionadas estão nela}
+    limites: false,         // false = trabalhando com rotas, true = com limites
     currentArrows: null,    // camada temporária das setas
     activeRelation: null,   // rota com as setas
     travadas: [],           // relações mantidas na seleção do mapa
@@ -195,6 +237,11 @@ globalThis.busRouteTool = {
         const r = [];
         for (let i = 0; i < this.modelo.getRowCount(); i++) r.push(this.modelo.getValueAt(i, COL_REL));
         return r;
+    },
+
+    // Rotas e limites ficam na mesma lista, mas só o modo atual aparece e pode ser marcado
+    doModo: function(rel) {
+        return ehLimite(rel) === this.limites;
     },
 
     relacoesMarcadas: function() {
@@ -226,7 +273,7 @@ globalThis.busRouteTool = {
         this.vias.forEach(via => {
             Array.from(via.getReferrers().toArray()).forEach(ref => {
                 if (!(ref instanceof Relation) || !ref.isUsable()) return;
-                if (!TIPOS_ROTA.includes(ref.get("type"))) return;
+                if (!ehRota(ref) && !ehLimite(ref)) return;
                 const id = ref.getUniqueId();
                 const c = this.contagem.get(id);
                 if (c) c.n++; else this.contagem.set(id, { rel: ref, n: 1 });
@@ -241,13 +288,13 @@ globalThis.busRouteTool = {
         if (ds) Array.from(ds.getSelectedRelations().toArray()).forEach(r => {
             if (usavel(r) && !contem(rels, r)) rels.push(r);
         });
-        return rels;
+        return rels.filter(r => this.doModo(r));
     },
 
     valores: function(rel) {
         const c = this.contagem.get(rel.getUniqueId());
-        return [rel.get("ref") || "", rel.get("name") || "sem nome",
-            c ? c.n + " de " + this.vias.length : "", rel.get("type") || "?", String(rel.getUniqueId()), rel];
+        return [(ehLimite(rel) ? rel.get("admin_level") : rel.get("ref")) || "", rel.get("name") || "sem nome",
+            c ? c.n + " de " + this.vias.length : "", nomeTipo(rel), String(rel.getUniqueId()), rel];
     },
 
     // ───────────── Atualização da tela ─────────────
@@ -313,10 +360,36 @@ globalThis.busRouteTool = {
 
     // Marca na lista as relações das vias selecionadas. Se nenhuma está na lista, mantém as marcadas.
     marcarDasVias: function() {
-        const rels = this.relacoesDaLista().filter(r => this.contagem.has(r.getUniqueId()));
+        const rels = this.relacoesDaLista().filter(r => this.doModo(r) && this.contagem.has(r.getUniqueId()));
         if (rels.length === 0) return;
         this.marcar(rels);
         this.atualizarControles();
+    },
+
+    // Alterna entre rotas e limites
+    trocarModo: function(limites) {
+        const ui = this.ui;
+        this.limites = limites;
+        (limites ? ui.radLimites : ui.radRotas).setSelected(true);
+        if (limites) this.removeArrows();
+        this.marcando = true;
+        try {
+            this.tabela.clearSelection();
+            this.sorter.sort(); // reaplica o filtro da lista
+        } finally {
+            this.marcando = false;
+        }
+        const coluna = this.tabela.getColumnModel().getColumn(this.tabela.convertColumnIndexToView(COL_REF));
+        coluna.setHeaderValue(limites ? "Nível" : "Linha");
+        this.tabela.getTableHeader().repaint();
+        ui.painelRole.setVisible(limites);
+        ui.painelModo.getBorder().setTitle(limites ? "3. Contorno dos limites" : "3. Direção da rota");
+        ui.painelModo.getLayout().show(ui.painelModo, limites ? "limites" : "rotas");
+        ui.painelModo.repaint();
+        this.informar(" ");
+        if (ui.chkMarcar.isSelected()) this.marcarDasVias();
+        this.atualizarControles();
+        this.manterSelecao();
     },
 
     linhasMudaram: function() {
@@ -340,7 +413,7 @@ globalThis.busRouteTool = {
 
     atualizarControles: function() {
         const ui = this.ui, v = this.vias.length;
-        const lista = this.relacoesDaLista(), marcadas = this.relacoesMarcadas();
+        const lista = this.relacoesDaLista().filter(r => this.doModo(r)), marcadas = this.relacoesMarcadas();
         const novas = this.candidatas().filter(r => !contem(lista, r)).length;
 
         ui.painelLista.getBorder().setTitle("1. Relações (" + lista.length +
@@ -350,11 +423,16 @@ globalThis.busRouteTool = {
         ui.btnIncluir.setEnabled(this.candidatas().length > 0);
         [ui.btnTirar, ui.btnEditar, ui.btnZoom].forEach(b => b.setEnabled(marcadas.length > 0));
 
+        const nRotas = n => plural(n, "rota", "rotas"), nLimites = n => plural(n, "limite", "limites");
+        const um = this.limites ? nLimites : nRotas, outro = this.limites ? nRotas : nLimites;
+        const noModo = Array.from(this.contagem.values()).filter(c => this.doModo(c.rel)).length;
+        const outras = this.contagem.size - noModo;
         let info;
         if (v === 0) info = "Selecione vias no mapa.";
         else {
             info = nVias(v) + (v === 1 ? " selecionada, " : " selecionadas, ") +
-                (this.contagem.size ? "em " + nRels(this.contagem.size) : "em nenhuma relação de rota") + ".";
+                (noModo ? "em " + um(noModo) : "em " + (this.limites ? "nenhum limite" : "nenhuma rota")) +
+                (outras ? " (e em " + outro(outras) + ")" : "") + ".";
             if (marcadas.length === 0) info += " Marque relações na lista.";
         }
         ui.lblVias.setText(info);
@@ -368,6 +446,7 @@ globalThis.busRouteTool = {
             ? "Remover " + nVias(v) + " de " + nRels(presentes.length) : "Remover vias");
         ui.btnRemover.setEnabled(pronto && presentes.length > 0);
 
+        if (this.limites) { this.atualizarContorno(marcadas); return; }
         const rota = this.rotaDirecao(), ligado = !!this.currentArrows;
         ui.lblRota.setText(rota ? nomeRel(rota) : "Marque uma relação na lista.");
         ui.lblRota.setToolTipText(rota ? nomeRel(rota) : null);
@@ -380,6 +459,29 @@ globalThis.busRouteTool = {
         const invertivel = m => m.getRole() === "forward" || m.getRole() === "backward";
         ui.btnInverterTodos.setEnabled(membros.some(invertivel));
         ui.btnInverterSel.setEnabled(membros.some(m => invertivel(m) && contem(this.vias, m.getMember())));
+    },
+
+    // Situação do contorno dos limites marcados
+    atualizarContorno: function(marcados) {
+        const ui = this.ui;
+        const contornos = marcados.map(verContorno);
+        const abertos = contornos.filter(c => c.pontas.length > 0 && c.incompletas === 0).length;
+        const faltando = contornos.filter(c => c.incompletas > 0).length;
+        const c = contornos[0];
+        let texto, aviso = abertos > 0;
+        if (marcados.length === 0) texto = "Marque um limite na lista.";
+        else if (marcados.length > 1) {
+            texto = (abertos ? abertos + " de " + marcados.length + " com contorno aberto" : "Nenhum contorno aberto") +
+                (faltando ? ", " + faltando + " sem baixar por completo" : "") + ".";
+        }
+        else if (c.incompletas) texto = "Não dá para conferir: " + (c.incompletas === 1 ? "falta" : "faltam") +
+            " baixar " + nVias(c.incompletas) + ".";
+        else if (c.vias === 0) { texto = "O limite não tem vias de contorno."; aviso = true; }
+        else if (c.pontas.length) texto = "Contorno aberto: " + plural(c.pontas.length, "ponta solta", "pontas soltas") + ".";
+        else texto = "Contorno fechado.";
+        ui.lblContorno.setText(texto);
+        ui.lblContorno.setForeground(aviso ? COR_AVISO : ui.corTexto);
+        ui.btnPontas.setEnabled(abertos > 0);
     },
 
     // ───────────── 1. Relações ─────────────
@@ -452,6 +554,7 @@ globalThis.busRouteTool = {
     adicionarMembros: function() {
         this.lerSelecao();
         const cmds = [];
+        const role = this.limites ? String(this.ui.cmbRole.getSelectedItem()) : "";
         let novos = 0, jaExistiam = 0, mestres = 0;
         this.relacoesMarcadas().forEach(rel => {
             if (rel.get("type") === "route_master") { mestres++; return; } // só aceita rotas, não vias
@@ -461,7 +564,7 @@ globalThis.busRouteTool = {
             novos += faltam.length;
             if (faltam.length === 0) return;
             const membros = new ArrayList(rel.getMembers());
-            faltam.forEach(w => membros.add(new RelationMember("", w)));
+            faltam.forEach(w => membros.add(new RelationMember(role, w)));
             cmds.push(new ChangeMembersCommand(rel, membros));
         });
         if (cmds.length) this.executar("Adicionar membros a relações", cmds);
@@ -493,7 +596,20 @@ globalThis.busRouteTool = {
         this.informar(plural(removidos, "membro removido", "membros removidos") + " de " + nRels(cmds.length) + ".");
     },
 
-    // ───────────── 3. Direção ─────────────
+    // ───────────── 3. Contorno dos limites ─────────────
+
+    // Seleciona no mapa e aproxima as pontas soltas dos limites marcados
+    verPontas: function() {
+        const nos = new ArrayList();
+        this.relacoesMarcadas().map(verContorno).filter(c => c.incompletas === 0)
+            .forEach(c => c.pontas.forEach(n => { if (!nos.contains(n)) nos.add(n); }));
+        if (nos.isEmpty()) return;
+        this.dataSet().setSelected(nos);
+        AutoScaleAction.zoomTo(nos);
+        this.informar(plural(nos.size(), "ponta solta selecionada", "pontas soltas selecionadas") + " no mapa.");
+    },
+
+    // ───────────── 3. Direção das rotas ─────────────
 
     semRole: function(m) {
         return m.isWay() && m.getWay().isUsable() && !m.getRole() && !ehParada(m);
@@ -652,10 +768,12 @@ globalThis.busRouteTool = {
         this.sorter = new TableRowSorter(this.modelo);
         [COL_REF, COL_NOME, COL_TIPO].forEach(c => this.sorter.setComparator(c, comparaTexto));
         [COL_VIAS, COL_ID].forEach(c => this.sorter.setComparator(c, comparaNumero));
+        const Filtro = Java.extend(RowFilter, { include: e => this.doModo(e.getValue(COL_REL)) });
+        this.sorter.setRowFilter(new Filtro());
         this.tabela.setRowSorter(this.sorter);
         const colunas = this.tabela.getColumnModel();
         colunas.removeColumn(colunas.getColumn(COL_REL)); // o objeto fica só no modelo
-        [55, 250, 60, 60, 75].forEach((w, c) => colunas.getColumn(c).setPreferredWidth(w));
+        [50, 195, 60, 165, 75].forEach((w, c) => colunas.getColumn(c).setPreferredWidth(w));
         this.tabela.getSelectionModel().addListSelectionListener(new ListSelectionListener({
             valueChanged: e => { if (!e.getValueIsAdjusting()) this.linhasMudaram(); }
         }));
@@ -685,6 +803,14 @@ globalThis.busRouteTool = {
             p.setBorder(BorderFactory.createTitledBorder(titulo));
             return p;
         };
+
+        // ── Rotas ou limites ──
+        ui.radRotas = acao(new JRadioButton("Rotas", true), () => this.trocarModo(false));
+        ui.radLimites = acao(new JRadioButton("Limites"), () => this.trocarModo(true));
+        const grupo = new ButtonGroup();
+        const escolha = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        escolha.add(new JLabel("Trabalhar com:"));
+        [ui.radRotas, ui.radLimites].forEach(b => { grupo.add(b); escolha.add(b); });
 
         // ── 1. Relações ──
         this.criarTabela();
@@ -719,7 +845,7 @@ globalThis.busRouteTool = {
         opcoes.add(ui.chkManter);
 
         const rolagem = new JScrollPane(this.tabela);
-        rolagem.setPreferredSize(new Dimension(500, 210));
+        rolagem.setPreferredSize(new Dimension(530, 210));
         ui.painelLista = bloco("1. Relações", new BorderLayout(0, 4));
         ui.painelLista.add(barra, BorderLayout.NORTH);
         ui.painelLista.add(rolagem, BorderLayout.CENTER);
@@ -732,7 +858,15 @@ globalThis.busRouteTool = {
         ui.btnRemover = botao("Remover vias", "Tira as vias selecionadas de cada relação marcada",
             () => this.removerMembros());
         const painelMembros = bloco("2. Vias selecionadas no mapa", new GridLayout(2, 1, 0, 4));
-        painelMembros.add(ui.lblVias);
+        ui.cmbRole = new JComboBox(Java.to(["outer", "inner"], "java.lang.String[]"));
+        ui.cmbRole.setToolTipText("outer: contorno externo. inner: buraco dentro do limite.");
+        ui.painelRole = new JPanel(new BorderLayout(4, 0));
+        ui.painelRole.add(new JLabel("Adicionar como: "), BorderLayout.CENTER);
+        ui.painelRole.add(ui.cmbRole, BorderLayout.EAST);
+        const topoMembros = new JPanel(new BorderLayout(6, 0));
+        topoMembros.add(ui.lblVias, BorderLayout.CENTER);
+        topoMembros.add(ui.painelRole, BorderLayout.EAST);
+        painelMembros.add(topoMembros);
         painelMembros.add(linha(ui.btnAdicionar, ui.btnRemover));
 
         // ── 3. Direção ──
@@ -749,9 +883,22 @@ globalThis.busRouteTool = {
         const topoDirecao = new JPanel(new BorderLayout(6, 0));
         topoDirecao.add(ui.lblRota, BorderLayout.CENTER);
         topoDirecao.add(ui.btnSetas, BorderLayout.EAST);
-        const painelDirecao = bloco("3. Direção da rota", new GridLayout(2, 1, 0, 4));
+        const painelDirecao = new JPanel(new GridLayout(2, 1, 0, 4));
         painelDirecao.add(topoDirecao);
         painelDirecao.add(linha(ui.btnCorrigir, ui.btnInverterSel, ui.btnInverterTodos));
+
+        // ── 3. Contorno (no lugar da direção, quando trabalha com limites) ──
+        ui.lblContorno = new JLabel(" ");
+        ui.btnPontas = botao("Ver pontas soltas", "Seleciona e aproxima no mapa os nós onde o contorno está aberto",
+            () => this.verPontas());
+        const linhaContorno = new JPanel(new BorderLayout(6, 0));
+        linhaContorno.add(ui.lblContorno, BorderLayout.CENTER);
+        linhaContorno.add(ui.btnPontas, BorderLayout.EAST);
+        const painelContorno = new JPanel(new BorderLayout());
+        painelContorno.add(linhaContorno, BorderLayout.NORTH);
+        ui.painelModo = bloco("3. Direção da rota", new CardLayout());
+        ui.painelModo.add(painelDirecao, "rotas");
+        ui.painelModo.add(painelContorno, "limites");
 
         // ── Rodapé com o resultado da última ação ──
         ui.rodape = new JLabel(" ");
@@ -762,14 +909,15 @@ globalThis.busRouteTool = {
         sul.setLayout(new BoxLayout(sul, BoxLayout.Y_AXIS));
         const linhaRodape = new JPanel(new BorderLayout());
         linhaRodape.add(ui.rodape, BorderLayout.CENTER);
-        [painelMembros, painelDirecao, linhaRodape].forEach(p => sul.add(p));
+        [painelMembros, ui.painelModo, linhaRodape].forEach(p => sul.add(p));
 
         const raiz = new JPanel(new BorderLayout(0, 2));
         raiz.setBorder(BorderFactory.createEmptyBorder(6, 6, 4, 6));
+        raiz.add(escolha, BorderLayout.NORTH);
         raiz.add(ui.painelLista, BorderLayout.CENTER);
         raiz.add(sul, BorderLayout.SOUTH);
 
-        const janela = new JDialog(MainApplication.getMainFrame(), "Rotas de Ônibus", false);
+        const janela = new JDialog(MainApplication.getMainFrame(), "Rotas e Limites", false);
         this.dialog = janela;
         janela.setContentPane(raiz);
         janela.pack();
@@ -813,6 +961,11 @@ globalThis.busRouteTool = {
         // Já abre com a lista das relações da seleção atual
         this.dsAtual = this.dataSet();
         this.atualizar();
+        // Sem rotas na seleção, mas com limites: já abre em Limites
+        this.limites = true;
+        const soLimites = this.candidatas().length > 0;
+        this.limites = false;
+        this.trocarModo(soLimites && this.candidatas().length === 0);
         if (this.candidatas().length > 0) this.incluirNaLista();
 
         new WindowGeometry(PREF_JANELA,

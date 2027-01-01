@@ -882,6 +882,15 @@ const DoubleArray      = Java.type("double[]");
     mainPanel.add(rowReto);
     mainPanel.add(Box.createVerticalStrut(6));
 
+    // Dica
+    const lblDica = new JLabel("<html><center>Shift: mantém a linha reta<br>Voltar o mouse: desfaz o degrau</center></html>");
+    lblDica.setPreferredSize(new Dimension(lblDica.getPreferredSize().width + 12, lblDica.getPreferredSize().height));
+    lblDica.setHorizontalAlignment(0); // SwingConstants.CENTER
+    const rowDica = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
+    rowDica.add(lblDica);
+    mainPanel.add(rowDica);
+    mainPanel.add(Box.createVerticalStrut(10));
+
     // Botões OK e Cancelar
     const rowBtnControle = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
     rowBtnControle.add(btnOk);

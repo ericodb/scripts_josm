@@ -32,6 +32,7 @@ const Color          = Java.type("java.awt.Color");
 const BasicStroke    = Java.type("java.awt.BasicStroke");
 const RenderingHints = Java.type("java.awt.RenderingHints");
 const Path2D         = Java.type("java.awt.geom.Path2D$Double");
+const Ellipse2D      = Java.type("java.awt.geom.Ellipse2D$Double");
 const ArrayList      = Java.type("java.util.ArrayList");
 const SwingUtilities  = Java.type("javax.swing.SwingUtilities");
 const WindowAdapter   = Java.extend(Java.type("java.awt.event.WindowAdapter"));
@@ -80,14 +81,12 @@ if (typeof josmContextResetHooks !== 'undefined') {
     josmContextResetHooks.register(cleanup);
 }
 
-if (globalThis.__scriptCleanup__) {
-    try { globalThis.__scriptCleanup__(); } catch(e) {}
+// Nome só deste script: a janela convive com as dos outros, que usam "scriptCleanup"
+// para se fecharem entre si. Rodar este mesmo script de novo troca a janela anterior.
+if (globalThis.repeticoesSelecaoCleanup) {
+    try { globalThis.repeticoesSelecaoCleanup(); } catch(e) {}
 }
-if (globalThis.scriptCleanup) {
-    try { globalThis.scriptCleanup(); } catch(e) {}
-}
-globalThis.__scriptCleanup__ = cleanup;
-globalThis.scriptCleanup = cleanup;
+globalThis.repeticoesSelecaoCleanup = cleanup;
 
 // LayerChangeListener
 const LayerChangeListener = Java.extend(
@@ -178,9 +177,11 @@ function desenharSeta(g, mv) {
     const passo = Math.hypot(p1.getX() - x0, p1.getY() - y0); // pixels entre cópias
     if (!(passo > 0.01)) return;
     const ux = (p1.getX() - x0) / passo, uy = (p1.getY() - y0) / passo;
-    const comprimento = Math.max(passo * num, 40);            // visível mesmo com zoom afastado
+    const comprimento = passo * num;
 
-    const TAM = 16; // tamanho da ponta
+    // Ponta e traço encolhem junto com o mapa ao afastar o zoom
+    const TAM = Math.max(4, Math.min(16, passo * 0.35));
+    const escala = TAM / 16;
     const forma = new Path2D();
     const ponta = function (d) {
         const x = x0 + ux * d, y = y0 + uy * d;
@@ -192,16 +193,17 @@ function desenharSeta(g, mv) {
     forma.moveTo(x0, y0);
     forma.lineTo(x0 + ux * comprimento, y0 + uy * comprimento);
     ponta(comprimento);
-    if (passo >= TAM * 2) for (let i = 1; i < num; i++) ponta(passo * i);
+    if (passo >= 8) for (let i = 1; i < num; i++) ponta(passo * i);
 
     g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
     // Contorno escuro por baixo, para aparecer sobre qualquer imagem de fundo
-    [[7, new Color(0, 0, 0, 170)], [3, new Color(0, 220, 255)]].forEach(function (c) {
+    [[7 * escala, new Color(0, 0, 0, 170)], [3 * escala, new Color(0, 220, 255)]].forEach(function (c) {
         g.setColor(c[1]);
-        g.setStroke(new BasicStroke(c[0], BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        // fround: o Java só aceita aqui números que caibam exatamente em float
+        g.setStroke(new BasicStroke(Math.fround(c[0]), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
         g.draw(forma);
-        const r = c[0] === 7 ? 7 : 5;
-        g.fillOval(Math.round(x0) - r, Math.round(y0) - r, 2 * r, 2 * r);
+        const r = c[0] / 2 + 3.5 * escala;
+        g.fill(new Ellipse2D(x0 - r, y0 - r, 2 * r, 2 * r));
     });
 }
 

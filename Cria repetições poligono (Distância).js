@@ -182,6 +182,15 @@ function desenhar_previa(g, mv, par) {
         return { forma: forma, fechada: w.isClosed() };
     });
 
+    // Caixa do grupo em pixels, para não desenhar cópias fora da tela
+    let x1 = Infinity, x2 = -Infinity, y1 = Infinity, y2 = -Infinity;
+    formas.forEach(function(f) {
+        const b = f.forma.getBounds2D();
+        x1 = Math.min(x1, b.getMinX()); x2 = Math.max(x2, b.getMaxX());
+        y1 = Math.min(y1, b.getMinY()); y2 = Math.max(y2, b.getMaxY());
+    });
+    const larg_tela = mv.getWidth(), alt_tela = mv.getHeight();
+
     const ref = plano.nos[0].getCoor(), p0 = mv.getPoint2D(ref);
     const linha = new Color(0, 220, 255), fundo = new Color(0, 220, 255, 60);
     g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
@@ -190,6 +199,7 @@ function desenhar_previa(g, mv, par) {
     plano.copias.forEach(function(k) {
         const p1 = mv.getPoint2D(new LatLon(ref.lat() + k.d_lat, ref.lon() + k.d_lon));
         const px = p1.getX() - p0.getX(), py = p1.getY() - p0.getY();
+        if (x2 + px < -2 || x1 + px > larg_tela + 2 || y2 + py < -2 || y1 + py > alt_tela + 2) return;
         g.translate(px, py);
         formas.forEach(function(f) {
             if (f.fechada) { g.setColor(fundo); g.fill(f.forma); }
@@ -420,7 +430,7 @@ function mostrar_ui() {
     c.gridy = 4; c.insets = new Insets(5, 5, 2, 5);
     main_panel.add(btn_at, c);
     
-    const lbl_hint = new JLabel("<html><div style='font-size: 10px; color: gray;'><i>* A prévia no mapa mostra onde as cópias vão ficar<br>* Valores negativos invertem o lado das cópias</i></div></html>");
+    const lbl_hint = new JLabel("<html><div style='font-size: 10px; color: gray;'><i>* A prévia no mapa mostra onde as cópias vão ficar<br>* As cópias só são criadas ao clicar em Aplicar<br>* Valores negativos invertem o lado das cópias</i></div></html>");
     c.gridy = 5; c.insets = new Insets(0, 5, 10, 5);
     main_panel.add(lbl_hint, c);
 
@@ -459,15 +469,14 @@ function mostrar_ui() {
         };
     };
 
-    const rodar = function(axis, delta) {
-        try {
-            if (axis !== null) {
-                const campo = axis === "p" ? txt_p : txt_a;
-                const passo = axis === "p" ? sp_st_p : sp_st_a;
-                const valor = ler_numero(campo);
-                if (valor !== null) campo.setText((valor + delta * passo.getValue()).toFixed(2));
-            }
+    // + e - só mudam o valor: a prévia acompanha e as cópias são criadas no Aplicar
+    const somar = function(campo, passo, sinal) {
+        const valor = ler_numero(campo);
+        if (valor !== null) campo.setText((valor + sinal * passo.getValue()).toFixed(2));
+    };
 
+    const aplicar = function() {
+        try {
             const par = ler_parametros();
             if (par === null) {
                 new Notification("Valor inválido nos campos.\nDigite um número válido.").setIcon(UIManager.getIcon("OptionPane.errorIcon")).show();
@@ -476,7 +485,7 @@ function mostrar_ui() {
             executar_criacao(par);
 
         } catch(e) {
-            java.lang.System.err.println("Erro em rodar(): " + e);
+            java.lang.System.err.println("Erro em aplicar(): " + e);
             new Notification("Erro ao processar:\n" + (e.message || "Verifique os valores")).setIcon(UIManager.getIcon("OptionPane.errorIcon")).show();
         }
     };
@@ -490,17 +499,19 @@ function mostrar_ui() {
     [spn_rp, spn_ra].forEach(function(s) { s.addChangeListener(repintar); });
     [rb_perp, rb_para, rb_ambos, chk_mesmo_lado].forEach(function(b) { b.addActionListener(repintar); });
 
-    btn_pp.addActionListener(function() { rodar("p", 1); });
-    btn_pm.addActionListener(function() { rodar("p", -1); });
-    btn_ap.addActionListener(function() { rodar("a", 1); });
-    btn_am.addActionListener(function() { rodar("a", -1); });
-    btn_at.addActionListener(function() { rodar(null, 0); });
+    btn_pp.addActionListener(function() { somar(txt_p, sp_st_p, 1); });
+    btn_pm.addActionListener(function() { somar(txt_p, sp_st_p, -1); });
+    btn_ap.addActionListener(function() { somar(txt_a, sp_st_a, 1); });
+    btn_am.addActionListener(function() { somar(txt_a, sp_st_a, -1); });
+    btn_at.addActionListener(function() { aplicar(); });
     
     btn_ok.addActionListener(function() {
         const total = copias_ativas();
         if (total > 0) {
             new Notification(total + " cópia(s) criada(s) com sucesso.")
                 .setIcon(UIManager.getIcon("OptionPane.informationIcon")).show();
+        } else {
+            avisar("Nenhuma cópia foi criada. Use Aplicar antes do OK.");
         }
         cleanup();
     });

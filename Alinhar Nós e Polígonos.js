@@ -24,6 +24,9 @@ const WindowConstants = Java.type("javax.swing.WindowConstants");
 const ImageProvider = Java.type("org.openstreetmap.josm.tools.ImageProvider");
 const ImageSizes = Java.type("org.openstreetmap.josm.tools.ImageProvider$ImageSizes");
 
+// Quanto a fila pode estar fora da direção das paredes (8 graus)
+const TOLERANCIA_PAREDE = 8 * Math.PI / 180;
+
 // --- Auxiliares ---
 
 function avisar(texto, icone) {
@@ -104,11 +107,58 @@ function criarItem(ways) {
     return { ways, nodes: Array.from(nos.values()), centro: centroDasWays(ways) };
 }
 
-// Ordena ao longo da fila. As pontas são os dois itens mais distantes entre si,
-// o que funciona igual em qualquer direção, inclusive em ruas na diagonal.
-function ordenar(items) {
-    const d = direcaoMaisLonga(items);
-    return ordenarPorDirecao(items, d[0], d[1]);
+// Ordena ao longo da fila: o primeiro e o último são as pontas, que ficam paradas.
+function ordenar(items, pontas) {
+    const [a, b] = pontas || acharPontas(items);
+    const d = diferenca(a, b);
+    const meio = ordenarPorDirecao(items.filter(i => i !== a && i !== b), d[0], d[1]);
+    return [a].concat(meio, [b]);
+}
+
+// Acha as pontas da fila. Uma casa muito afastada pode ficar mais longe do que a
+// ponta verdadeira, então vale primeiro o par de itens que está na direção das
+// paredes e tem todos os outros entre eles. Sem um par assim (filas em escada,
+// polígonos redondos), as pontas são os dois itens mais distantes entre si.
+function acharPontas(items) {
+    const parede = direcaoDasParedes(items);
+    let distantes = null, maior = -1;
+    let alinhados = null, menorAngulo = TOLERANCIA_PAREDE;
+    for (let i = 0; i < items.length; i++) {
+        for (let j = i + 1; j < items.length; j++) {
+            const a = items[i], b = items[j];
+            const v = diferenca(a, b);
+            const d = Math.hypot(v[0], v[1]);
+            if (d > maior) { maior = d; distantes = [a, b]; }
+            if (parede === null || d === 0) continue;
+
+            const giro = Math.atan2(v[1], v[0]) - parede;
+            const angulo = Math.abs(giro - Math.round(giro / (Math.PI / 2)) * (Math.PI / 2));
+            if (angulo >= menorAngulo) continue;
+            const todosEntre = items.every(k => {
+                const w = diferenca(a, k);
+                const t = (w[0] * v[0] + w[1] * v[1]) / (d * d);
+                return t > -1e-6 && t < 1 + 1e-6;
+            });
+            if (todosEntre) { menorAngulo = angulo; alinhados = [a, b]; }
+        }
+    }
+    return alinhados || distantes;
+}
+
+// Direção predominante das paredes (radianos, igual a cada 90 graus),
+// ou null quando as paredes não seguem uma direção comum
+function direcaoDasParedes(items) {
+    let c = 0, s = 0, total = 0;
+    items.forEach(item => item.ways.forEach(way => {
+        const nodes = way.getNodes();
+        for (let i = 0; i + 1 < nodes.size(); i++) {
+            const a = nodes.get(i).getEastNorth(), b = nodes.get(i + 1).getEastNorth();
+            const x = b.east() - a.east(), y = b.north() - a.north();
+            const comp = Math.hypot(x, y), ang = 4 * Math.atan2(y, x);
+            c += comp * Math.cos(ang); s += comp * Math.sin(ang); total += comp;
+        }
+    }));
+    return total > 0 && Math.hypot(c, s) / total > 0.7 ? Math.atan2(s, c) / 4 : null;
 }
 
 function direcaoMaisLonga(items) {
@@ -133,7 +183,8 @@ function ordenarPorDirecao(items, dx, dy) {
 }
 
 // Junta os itens de dois em dois. Testa algumas direções para a fila e fica com
-// a que dá os pares mais parecidos entre si (mesma distância e mesma direção).
+// a que dá os pares mais parecidos entre si (mesma distância e mesma direção) e
+// com o espaçamento mais regular ao longo da fila.
 function formarPares(items, juntar) {
     const n = items.length;
     if (n === 0) return [];
@@ -153,13 +204,17 @@ function formarPares(items, juntar) {
         diferenca(porEixo[0], porEixo[n - 1]),
         direcaoMaisLonga(items)
     ];
+    const parede = direcaoDasParedes(items);
+    if (parede !== null) {
+        direcoes.push([Math.cos(parede), Math.sin(parede)], [-Math.sin(parede), Math.cos(parede)]);
+    }
 
     let melhor = null, menor = Infinity;
     direcoes.forEach(d => {
         const ordenados = ordenarPorDirecao(items, d[0], d[1]);
         const pares = [];
         for (let i = 0; i + 1 < n; i += 2) pares.push([ordenados[i], ordenados[i + 1]]);
-        const nota = diferencaEntrePares(pares);
+        const nota = diferencaEntrePares(pares) + irregularidade(pares, d);
         if (nota < menor * 0.999) { menor = nota; melhor = pares; }
     });
     return melhor.map(p => juntar(p[0], p[1]));
@@ -176,10 +231,22 @@ function diferencaEntrePares(pares) {
     return vs.reduce((s, v) => s + Math.pow(v[0] - mx, 2) + Math.pow(v[1] - my, 2), 0);
 }
 
+// Quanto os centros dos pares fogem de um espaçamento igual na direção da fila
+function irregularidade(pares, d) {
+    const comp = Math.hypot(d[0], d[1]) || 1;
+    const base = pares[0][0];
+    const pos = pares.map(p => {
+        const a = diferenca(base, p[0]), b = diferenca(base, p[1]);
+        return ((a[0] + b[0]) * d[0] + (a[1] + b[1]) * d[1]) / (2 * comp);
+    });
+    const n = pos.length - 1;
+    return pos.reduce((s, x, i) => s + Math.pow(x - (pos[0] + (pos[n] - pos[0]) * i / n), 2), 0);
+}
+
 // Distribui os itens entre o primeiro e o último, que ficam parados.
 // Cada item anda inteiro e cada nó é movido uma única vez.
-function distribuir(items) {
-    const ordenados = ordenar(items);
+function distribuir(items, pontas) {
+    const ordenados = ordenar(items, pontas);
     const ultimo = ordenados.length - 1;
     const A = ordenados[0].centro;
     const C = ordenados[ultimo].centro;
@@ -199,6 +266,19 @@ function distribuir(items) {
         }
     }
     return { comandos, movidos };
+}
+
+// Pontas indicadas pela ordem da seleção: itens com o primeiro e o último selecionado.
+// Devolve undefined no modo automático e null quando os dois estão no mesmo item.
+function pontasDaSelecao(items, selecionados, usarSelecao, doItem) {
+    if (!usarSelecao) return undefined;
+    const achar = p => items.find(i => doItem(i).some(x => x.equals(p)));
+    const a = achar(selecionados[0]), b = achar(selecionados[selecionados.length - 1]);
+    if (a === b) {
+        avisar("O primeiro e o último selecionados estão no mesmo polígono, bloco ou par. Selecione de novo, começando por uma ponta e terminando na outra.", "warning");
+        return null;
+    }
+    return [a, b];
 }
 
 // Quantas ways fora da seleção estão presas a nós movidos e vão esticar
@@ -232,16 +312,17 @@ function agruparPorPoligono(nodes) {
     nodes.forEach(node => {
         const poly = encontrarPoligonoPai(node);
         const key  = poly ? poly.getUniqueId() : node.getUniqueId();
-        if (!mapa.has(key)) mapa.set(key, []);
-        mapa.get(key).push(node);
+        if (!mapa.has(key)) mapa.set(key, { nodes: [], ways: poly ? [poly] : [] });
+        mapa.get(key).nodes.push(node);
     });
-    return Array.from(mapa.values()).map(criarGrupoDeNos);
+    return Array.from(mapa.values()).map(g => criarGrupoDeNos(g.nodes, g.ways));
 }
 
-function criarGrupoDeNos(nodes) {
+function criarGrupoDeNos(nodes, ways) {
     const ens = nodes.map(n => n.getEastNorth());
     return {
         nodes,
+        ways,
         centro: new EastNorth(
             ens.reduce((s, e) => s + e.east(),  0) / ens.length,
             ens.reduce((s, e) => s + e.north(), 0) / ens.length
@@ -251,7 +332,7 @@ function criarGrupoDeNos(nodes) {
 
 // --- Alinhar Nós ---
 
-function alinharNos(dataset, modoPares) {
+function alinharNos(dataset, modoPares, usarSelecao) {
     const selectedNodes = [];
     const it = dataset.getSelectedNodes().iterator();
     while (it.hasNext()) selectedNodes.push(it.next());
@@ -263,13 +344,15 @@ function alinharNos(dataset, modoPares) {
             avisar("Para o modo 'Pares', selecione nós de um número PAR de polígonos (mínimo de 6).", "warning");
             return;
         }
-        grupos = formarPares(grupos, (a, b) => criarGrupoDeNos(a.nodes.concat(b.nodes)));
+        grupos = formarPares(grupos, (a, b) => criarGrupoDeNos(a.nodes.concat(b.nodes), a.ways.concat(b.ways)));
     } else if (grupos.length < 3) {
         avisar("Selecione nós de pelo menos 3 polígonos.", "information");
         return;
     }
 
-    const { comandos } = distribuir(grupos);
+    const pontas = pontasDaSelecao(grupos, selectedNodes, usarSelecao, g => g.nodes);
+    if (pontas === null) return;
+    const { comandos } = distribuir(grupos, pontas);
     if (comandos.isEmpty()) {
         avisar("Nenhum nó precisou ser movido.", "information");
         return;
@@ -281,7 +364,7 @@ function alinharNos(dataset, modoPares) {
 
 // --- Alinhar Polígonos ---
 
-function alinharPoligonos(dataset, modoPares) {
+function alinharPoligonos(dataset, modoPares, usarSelecao) {
     const ways = [];
     const it = dataset.getSelectedWays().iterator();
     while (it.hasNext()) ways.push(it.next());
@@ -310,7 +393,9 @@ function alinharPoligonos(dataset, modoPares) {
         return;
     }
 
-    const { comandos, movidos } = distribuir(itens);
+    const pontas = pontasDaSelecao(itens, ways, usarSelecao, i => i.ways);
+    if (pontas === null) return;
+    const { comandos, movidos } = distribuir(itens, pontas);
     if (comandos.isEmpty()) {
         avisar("Nada foi ajustado.", "information");
         return;
@@ -358,6 +443,15 @@ function main() {
     mainPanel.add(typePanel);
     mainPanel.add(modePanel);
 
+    const endsPanel = new JPanel();
+    endsPanel.setBorder(BorderFactory.createTitledBorder("Pontas da fila (ficam paradas)"));
+    const endsGroup    = new ButtonGroup();
+    const radioAuto    = new JRadioButton("Automático", true);
+    const radioSelecao = new JRadioButton("1º e último selecionados", false);
+    radioSelecao.setToolTipText("Selecione com Ctrl+clique, começando por uma ponta e terminando na outra");
+    [radioAuto, radioSelecao].forEach(r => { endsGroup.add(r); endsPanel.add(r); });
+    mainPanel.add(endsPanel);
+
     const buttonPanel = new JPanel();
     const okBtn     = new JButton("Aceitar",  ImageProvider.get("ok", ImageSizes.SMALLICON));
     const cancelBtn = new JButton("Cancelar", ImageProvider.get("cancel", ImageSizes.SMALLICON));
@@ -371,9 +465,9 @@ function main() {
     okBtn.addActionListener(function(e) {
         const modoPares = radioPares.isSelected();
         if (radioNos.isSelected()) {
-            alinharNos(dataset, modoPares);
+            alinharNos(dataset, modoPares, radioSelecao.isSelected());
         } else {
-            alinharPoligonos(dataset, modoPares);
+            alinharPoligonos(dataset, modoPares, radioSelecao.isSelected());
         }
         dialog.dispose();
     });

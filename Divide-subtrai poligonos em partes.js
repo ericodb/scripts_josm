@@ -13,6 +13,8 @@ const UndoRedoHandler  = Java.type("org.openstreetmap.josm.data.UndoRedoHandler"
 const UIManager        = Java.type("javax.swing.UIManager");
 const ArrayList        = Java.type("java.util.ArrayList");
 const ImageProvider    = Java.type("org.openstreetmap.josm.tools.ImageProvider");
+const ImageSizes       = Java.type("org.openstreetmap.josm.tools.ImageProvider$ImageSizes");
+const Dimension        = Java.type("java.awt.Dimension");
 
 // Imports para a Interface Gráfica (Swing)
 const JDialog          = Java.type("javax.swing.JDialog");
@@ -293,21 +295,34 @@ const DoubleArray      = Java.type("double[]");
     // Segue o mouse só com trechos horizontais e verticais: quando ele se afasta um degrau
     // da linha atual, faz um canto ali e continua na outra direção. Se bloqueado(ponto) for
     // informado, não faz canto com o mouse ou o próprio canto em ponto bloqueado: segue reto.
+    // Pontos com travado = true (Shift) também seguem reto. Voltar com o mouse até o último
+    // canto desfaz esse canto.
     function criarEscada(pts, degrau, bloqueado) {
         const cantos = [pts[0]];
-        let h = null; // direção do trecho atual (null = ainda indefinida)
+        let h = null;      // direção do trecho atual (null = ainda indefinida)
         let ponta = null;
+        let solto = null;  // posição do mouse, fora da linha, quando o Shift foi solto
         for (let i = 1; i < pts.length; i++) {
             const p = pts[i], c = cantos[cantos.length - 1];
             const dx = Math.abs(p.x - c.x), dy = Math.abs(p.y - c.y);
             if (h === null) {
                 if (Math.max(dx, dy) < degrau) continue;
                 h = dx >= dy;
-            } else if ((h ? dy : dx) >= degrau) {
+            } else if (p.travado) {
+                solto = p;
+            } else if (cantos.length > 1 && (h ? dx : dy) < degrau / 2) {
+                cantos.pop();
+                h = !h;
+                solto = null;
+            } else if ((h ? dy : dx) < degrau) {
+                solto = null; // o mouse está de volta à linha
+            } else if (!solto || Math.abs(h ? p.y - solto.y : p.x - solto.x) >= degrau) {
+                // Ao soltar o Shift, o desvio acumulado não vira degrau: só um novo movimento vira
                 const canto = h ? { x: p.x, y: c.y } : { x: c.x, y: p.y };
                 if (!bloqueado || (!bloqueado(p) && !bloqueado(canto))) {
                     cantos.push(canto);
                     h = !h;
+                    solto = null;
                 }
             }
             const ult = cantos[cantos.length - 1];
@@ -351,7 +366,7 @@ const DoubleArray      = Java.type("double[]");
         }
 
         const plano = criarPlano(traco[0], dir.angulo);
-        const xy = traco.map(plano.paraXY);
+        const xy = traco.map(p => Object.assign(plano.paraXY(p), { travado: p.travado }));
         const pts = escada || reto
             ? criarEscada(xy, TRACO.DEGRAU_PX * mPorPx, reto ? p => naBarreira(plano.paraGeo(p)) : null)
             : simplificar(xy, TRACO.SIMPLIFICA_PX * mPorPx);
@@ -667,7 +682,7 @@ const DoubleArray      = Java.type("double[]");
 
     function registrarPonto(e, mv) {
         const ll = mv.getLatLon(e.getX(), e.getY());
-        const p = { lat: ll.lat(), lon: ll.lon() };
+        const p = { lat: ll.lat(), lon: ll.lon(), travado: e.isShiftDown() };
         tracoAtual.push(p);
         if (rastroAtual) rastroAtual.adicionar(p);
         else rastroAtual = criarRastro(MainApplication.getLayerManager().getEditDataSet(), p);
@@ -754,7 +769,7 @@ const DoubleArray      = Java.type("double[]");
                 btnTraco.setSelected(false);
             },
             getModeHelpText: function () {
-                return "Clique, contorne em degraus e clique para cortar, ou arraste à mão livre. Esc ou botão direito cancela.";
+                return "Clique, contorne em degraus e clique para cortar (Shift mantém a linha reta), ou arraste à mão livre. Esc ou botão direito cancela.";
             },
             // Duas formas de desenhar: arrastar e soltar (mão livre) ou
             // clicar, mover sem segurar e clicar de novo (escada)
@@ -812,7 +827,9 @@ const DoubleArray      = Java.type("double[]");
             return;
         }
         if (!modoTraco) modoTraco = criarModoTraco();
+        // Só volta depois para um modo do próprio JOSM: o de outro script pode já ter sido fechado
         modoAnterior = map.mapMode;
+        if (modoAnterior && !String(modoAnterior.getClass().getName()).startsWith("org.openstreetmap.")) modoAnterior = null;
         if (!map.selectMapMode(modoTraco)) btnTraco.setSelected(false);
     }
 
@@ -835,14 +852,18 @@ const DoubleArray      = Java.type("double[]");
     mainPanel.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
 
     // Instanciação dos botões
-    const btnOk     = new JButton("OK", UIManager.getIcon("OptionPane.yesIcon"));
-    const btnCan    = new JButton("Cancelar", UIManager.getIcon("OptionPane.noIcon"));
+    const icone = function (nome) {
+        try { return ImageProvider.get("", nome, ImageSizes.SMALLICON); } catch(e) { return null; }
+    };
+    const btnOk     = new JButton("OK", icone("ok"));
+    const btnCan    = new JButton("Cancelar", icone("cancel"));
 
     // Botão Traço livre
     const btnTraco = new JToggleButton("Traço livre", ImageProvider.getIfAvailable("mapmode", "rope"));
     btnTraco.setToolTipText("<html>Desenhe a parte a subtrair. O corte vale para todos os polígonos<br>" +
         "por onde o traço passa, destacados em laranja.<br>" +
-        "• Escada: clique, mova o mouse e clique de novo para cortar<br>" +
+        "• Escada: clique, mova o mouse e clique de novo para cortar.<br>" +
+        "&nbsp;&nbsp;Segure Shift para manter a linha reta; volte com o mouse para desfazer um degrau.<br>" +
         "• Mão livre: arraste e solte<br>" +
         "Esc ou botão direito cancela o desenho e permite recomeçar.</html>");
     const rowBtnTraco = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
@@ -854,16 +875,31 @@ const DoubleArray      = Java.type("double[]");
     const chkReto = new JCheckBox("Sem ângulos dentro dos polígonos");
     chkReto.setToolTipText("<html>Enquanto o ponteiro está dentro de um polígono, o traço segue reto.<br>" +
         "Assim um retângulo cortado continua retângulo, em vez de virar um L.</html>");
+    // Folga para o tema (FlatLaf) não cortar o fim do texto
+    chkReto.setPreferredSize(new Dimension(chkReto.getPreferredSize().width + 12, chkReto.getPreferredSize().height));
     const rowReto = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
     rowReto.add(chkReto);
     mainPanel.add(rowReto);
     mainPanel.add(Box.createVerticalStrut(6));
+
+    // Dica
+    const lblDica = new JLabel("<html><center>Shift: mantém a linha reta<br>Voltar o mouse: desfaz o degrau</center></html>");
+    lblDica.setPreferredSize(new Dimension(lblDica.getPreferredSize().width + 12, lblDica.getPreferredSize().height));
+    lblDica.setHorizontalAlignment(0); // SwingConstants.CENTER
+    const rowDica = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
+    rowDica.add(lblDica);
+    mainPanel.add(rowDica);
+    mainPanel.add(Box.createVerticalStrut(10));
 
     // Botões OK e Cancelar
     const rowBtnControle = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
     rowBtnControle.add(btnOk);
     rowBtnControle.add(btnCan);
     mainPanel.add(rowBtnControle);
+
+    [btnOk, btnCan, btnTraco].forEach(function (b) {
+        b.setPreferredSize(new Dimension(b.getPreferredSize().width + 6, Math.max(30, b.getPreferredSize().height)));
+    });
 
     // Configuração dos Eventos dos Botões
     btnTraco.addActionListener(new ActionListener({
@@ -879,6 +915,12 @@ const DoubleArray      = Java.type("double[]");
         if (isCleanedUp) return;
         isCleanedUp = true;
         try { desligarTraco(); } catch(e) {}
+        // Todo MapMode ouve camadas e seleção desde que é criado. Sem o destroy, o "Reset context"
+        // deixaria esses ouvintes chamando um script já encerrado, o que derruba o JOSM.
+        if (modoTraco) {
+            try { modoTraco.destroy(); } catch(e) {}
+            modoTraco = null;
+        }
 
         if (dialog) {
             try {
@@ -902,14 +944,12 @@ const DoubleArray      = Java.type("double[]");
         josmContextResetHooks.register(cleanup);
     }
 
-    if (globalThis.__scriptCleanup__) {
-        try { globalThis.__scriptCleanup__(); } catch(e) {}
+    // Nome só deste script: a janela convive com as dos outros, que usam "scriptCleanup"
+    // para se fecharem entre si. Rodar este mesmo script de novo troca a janela anterior.
+    if (globalThis.subtracaoAreasCleanup) {
+        try { globalThis.subtracaoAreasCleanup(); } catch(e) {}
     }
-    if (globalThis.scriptCleanup) {
-        try { globalThis.scriptCleanup(); } catch(e) {}
-    }
-    globalThis.__scriptCleanup__ = cleanup;
-    globalThis.scriptCleanup = cleanup;
+    globalThis.subtracaoAreasCleanup = cleanup;
 
     btnOk.addActionListener(new ActionListener({
         actionPerformed: function() {

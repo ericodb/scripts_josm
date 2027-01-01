@@ -13,6 +13,8 @@ const UndoRedoHandler  = Java.type("org.openstreetmap.josm.data.UndoRedoHandler"
 const UIManager        = Java.type("javax.swing.UIManager");
 const ArrayList        = Java.type("java.util.ArrayList");
 const ImageProvider    = Java.type("org.openstreetmap.josm.tools.ImageProvider");
+const ImageSizes       = Java.type("org.openstreetmap.josm.tools.ImageProvider$ImageSizes");
+const Dimension        = Java.type("java.awt.Dimension");
 
 // Imports para a Interface Gráfica (Swing)
 const JDialog          = Java.type("javax.swing.JDialog");
@@ -812,7 +814,9 @@ const DoubleArray      = Java.type("double[]");
             return;
         }
         if (!modoTraco) modoTraco = criarModoTraco();
+        // Só volta depois para um modo do próprio JOSM: o de outro script pode já ter sido fechado
         modoAnterior = map.mapMode;
+        if (modoAnterior && !String(modoAnterior.getClass().getName()).startsWith("org.openstreetmap.")) modoAnterior = null;
         if (!map.selectMapMode(modoTraco)) btnTraco.setSelected(false);
     }
 
@@ -835,8 +839,11 @@ const DoubleArray      = Java.type("double[]");
     mainPanel.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
 
     // Instanciação dos botões
-    const btnOk     = new JButton("OK", UIManager.getIcon("OptionPane.yesIcon"));
-    const btnCan    = new JButton("Cancelar", UIManager.getIcon("OptionPane.noIcon"));
+    const icone = function (nome) {
+        try { return ImageProvider.get("", nome, ImageSizes.SMALLICON); } catch(e) { return null; }
+    };
+    const btnOk     = new JButton("OK", icone("ok"));
+    const btnCan    = new JButton("Cancelar", icone("cancel"));
 
     // Botão Traço livre
     const btnTraco = new JToggleButton("Traço livre", ImageProvider.getIfAvailable("mapmode", "rope"));
@@ -854,6 +861,8 @@ const DoubleArray      = Java.type("double[]");
     const chkReto = new JCheckBox("Sem ângulos dentro dos polígonos");
     chkReto.setToolTipText("<html>Enquanto o ponteiro está dentro de um polígono, o traço segue reto.<br>" +
         "Assim um retângulo cortado continua retângulo, em vez de virar um L.</html>");
+    // Folga para o tema (FlatLaf) não cortar o fim do texto
+    chkReto.setPreferredSize(new Dimension(chkReto.getPreferredSize().width + 12, chkReto.getPreferredSize().height));
     const rowReto = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));
     rowReto.add(chkReto);
     mainPanel.add(rowReto);
@@ -864,6 +873,10 @@ const DoubleArray      = Java.type("double[]");
     rowBtnControle.add(btnOk);
     rowBtnControle.add(btnCan);
     mainPanel.add(rowBtnControle);
+
+    [btnOk, btnCan, btnTraco].forEach(function (b) {
+        b.setPreferredSize(new Dimension(b.getPreferredSize().width + 6, Math.max(30, b.getPreferredSize().height)));
+    });
 
     // Configuração dos Eventos dos Botões
     btnTraco.addActionListener(new ActionListener({
@@ -879,6 +892,12 @@ const DoubleArray      = Java.type("double[]");
         if (isCleanedUp) return;
         isCleanedUp = true;
         try { desligarTraco(); } catch(e) {}
+        // Todo MapMode ouve camadas e seleção desde que é criado. Sem o destroy, o "Reset context"
+        // deixaria esses ouvintes chamando um script já encerrado, o que derruba o JOSM.
+        if (modoTraco) {
+            try { modoTraco.destroy(); } catch(e) {}
+            modoTraco = null;
+        }
 
         if (dialog) {
             try {
@@ -902,14 +921,12 @@ const DoubleArray      = Java.type("double[]");
         josmContextResetHooks.register(cleanup);
     }
 
-    if (globalThis.__scriptCleanup__) {
-        try { globalThis.__scriptCleanup__(); } catch(e) {}
+    // Nome só deste script: a janela convive com as dos outros, que usam "scriptCleanup"
+    // para se fecharem entre si. Rodar este mesmo script de novo troca a janela anterior.
+    if (globalThis.subtracaoAreasCleanup) {
+        try { globalThis.subtracaoAreasCleanup(); } catch(e) {}
     }
-    if (globalThis.scriptCleanup) {
-        try { globalThis.scriptCleanup(); } catch(e) {}
-    }
-    globalThis.__scriptCleanup__ = cleanup;
-    globalThis.scriptCleanup = cleanup;
+    globalThis.subtracaoAreasCleanup = cleanup;
 
     btnOk.addActionListener(new ActionListener({
         actionPerformed: function() {

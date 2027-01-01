@@ -1,8 +1,9 @@
 "use strict";
 
 // Substitui a geometria de linhas antigas (com ID) pela de linhas novas (sem ID), em lote.
-// Selecione as antigas e as novas e execute: cada antiga forma par com a nova mais parecida,
-// recebe a geometria dela e mantém ID, etiquetas e relações. A nova é apagada.
+// Selecione as antigas e as novas e execute. O diálogo mostra os pares e o que acontece com os nós
+// antes de alterar qualquer coisa. Cada antiga recebe a geometria da nova do seu par e mantém ID,
+// etiquetas e relações. A nova é apagada.
 
 // --- IMPORTAÇÕES ---
 const Way = Java.type("org.openstreetmap.josm.data.osm.Way");
@@ -16,9 +17,28 @@ const ChangeNodesCommand = Java.type("org.openstreetmap.josm.command.ChangeNodes
 const DeleteCommand = Java.type("org.openstreetmap.josm.command.DeleteCommand");
 const UIManager = Java.type("javax.swing.UIManager");
 const JLabel = Java.type("javax.swing.JLabel");
-const JOptionPane = Java.type("javax.swing.JOptionPane");
+const JDialog = Java.type("javax.swing.JDialog");
+const JPanel = Java.type("javax.swing.JPanel");
+const JButton = Java.type("javax.swing.JButton");
+const JRadioButton = Java.type("javax.swing.JRadioButton");
+const ButtonGroup = Java.type("javax.swing.ButtonGroup");
+const JTable = Java.type("javax.swing.JTable");
+const JScrollPane = Java.type("javax.swing.JScrollPane");
+const JComponent = Java.type("javax.swing.JComponent");
+const KeyStroke = Java.type("javax.swing.KeyStroke");
+const WindowConstants = Java.type("javax.swing.WindowConstants");
+const ListSelectionModel = Java.type("javax.swing.ListSelectionModel");
+const DefaultTableModel = Java.type("javax.swing.table.DefaultTableModel");
+const DefaultTableCellRenderer = Java.type("javax.swing.table.DefaultTableCellRenderer");
 const BorderFactory = Java.type("javax.swing.BorderFactory");
+const BorderLayout = Java.type("java.awt.BorderLayout");
+const FlowLayout = Java.type("java.awt.FlowLayout");
+const Dimension = Java.type("java.awt.Dimension");
+const MouseAdapter = Java.type("java.awt.event.MouseAdapter");
 const Color = Java.type("java.awt.Color");
+const ImageProvider = Java.type("org.openstreetmap.josm.tools.ImageProvider");
+const ImageSizes = Java.type("org.openstreetmap.josm.tools.ImageProvider$ImageSizes");
+const BoundingXYVisitor = Java.type("org.openstreetmap.josm.data.osm.visitor.BoundingXYVisitor");
 const ArrayList = Java.type("java.util.ArrayList");
 
 (function() {
@@ -114,8 +134,8 @@ const ArrayList = Java.type("java.util.ArrayList");
         return a.reduce((soma, p, i) => soma + distancia(p, b[i]), 0) / a.length;
     }
 
-    // Os pares mais parecidos são formados primeiro, qualquer que seja a ordem da seleção
-    function formarPares(antigas, novas) {
+    // Compara cada antiga com cada nova: distância média entre os traçados e sentido
+    function compararLinhas(antigas, novas) {
         const amostrasNovas = novas.map(amostrar);
         const candidatos = [];
         antigas.forEach(antiga => {
@@ -130,7 +150,11 @@ const ArrayList = Java.type("java.util.ArrayList");
                 });
             });
         });
-        candidatos.sort((x, y) => x.dist - y.dist);
+        return candidatos.sort((x, y) => x.dist - y.dist);
+    }
+
+    // Os pares mais parecidos são formados primeiro, qualquer que seja a ordem da seleção
+    function paresPorTracado(candidatos) {
         const usadas = new Set();
         return candidatos.filter(c => {
             if (usadas.has(c.antiga) || usadas.has(c.nova)) return false;
@@ -138,6 +162,22 @@ const ArrayList = Java.type("java.util.ArrayList");
             usadas.add(c.nova);
             return true;
         });
+    }
+
+    // A antiga com mais nós fica com a nova com mais nós, e assim por diante.
+    // Entre linhas com a mesma quantidade, vale o traçado mais parecido.
+    function paresPorQuantidade(candidatos) {
+        const pares = [];
+        let restantes = candidatos;
+        while (restantes.length > 0) {
+            const maiorAntiga = restantes.reduce((m, c) => Math.max(m, c.antiga.getRealNodesCount()), 0);
+            const maiorNova = restantes.reduce((m, c) => Math.max(m, c.nova.getRealNodesCount()), 0);
+            const par = restantes.find(c =>
+                c.antiga.getRealNodesCount() === maiorAntiga && c.nova.getRealNodesCount() === maiorNova);
+            pares.push(par);
+            restantes = restantes.filter(c => c.antiga !== par.antiga && c.nova !== par.nova);
+        }
+        return pares;
     }
 
     // --- PLANEJAMENTO ---
@@ -277,41 +317,45 @@ const ArrayList = Java.type("java.util.ArrayList");
         const sobras = Array.from(new Set([...nosAntigas, ...nosNovas])).filter(n =>
             !emUso.has(n) && linhasQueUsam(n).every(w => envolvidas.has(w) || deFora.has(w)));
 
-        // Ligações com linhas de fora que a nova geometria não tem mais
-        let desligadas = 0;
-        pares.forEach((p, i) => {
-            const vizinhas = nos => {
-                const s = new Set();
-                nos.forEach(n => linhasQueUsam(n).forEach(w => { if (!envolvidas.has(w)) s.add(w); }));
-                return s;
+        const apagar = sobras.filter(n => !temValorProprio(n));
+        const seraApagado = new Set(apagar);
+        const vizinhas = nos => {
+            const s = new Set();
+            nos.forEach(n => linhasQueUsam(n).forEach(w => { if (!envolvidas.has(w)) s.add(w); }));
+            return s;
+        };
+
+        // Números de cada par, para o panorama
+        const porPar = pares.map((p, i) => {
+            const finais = Array.from(new Set(alteracoes[i].nos));
+            const depois = vizinhas(finais);
+            return {
+                mantidos: finais.filter(n => !n.isNew()).length,
+                adicionados: finais.filter(n => n.isNew()).length,
+                apagados: Array.from(new Set(nosDe(p.antiga))).filter(n => !n.isNew() && seraApagado.has(n)).length,
+                // Ligações com linhas de fora que a nova geometria não tem mais
+                desligadas: Array.from(vizinhas(nosDe(p.antiga))).filter(w => !depois.has(w)).length
             };
-            const depois = vizinhas(alteracoes[i].nos);
-            vizinhas(nosDe(p.antiga)).forEach(w => { if (!depois.has(w)) desligadas++; });
         });
+
+        // Fora da área baixada pode haver linhas presas a estes nós que o JOSM não mostra
+        const area = ds.getDataSourceArea();
+        const foraDaArea = mover.map(m => m.no).concat(apagar).filter(n =>
+            !n.isNew() && (area === null || !area.contains(n.lon(), n.lat()))).length;
 
         return {
             mover: mover,
             alteracoes: alteracoes,
-            apagar: sobras.filter(n => !temValorProprio(n)),
-            soltosComDados: sobras.filter(temValorProprio).length,
+            apagar: apagar,
+            porPar: porPar,
+            mantidos: Array.from(emUso).filter(n => !n.isNew()).length,
             adicionados: Array.from(emUso).filter(n => n.isNew()).length,
-            desligadas: desligadas
+            antigosApagados: apagar.filter(n => !n.isNew()).length,
+            etiquetadosMovidos: mover.filter(m => m.no.isTagged()).length,
+            soltosComDados: sobras.length - apagar.length,
+            desligadas: porPar.reduce((soma, x) => soma + x.desligadas, 0),
+            foraDaArea: foraDaArea
         };
-    }
-
-    // Fora da área baixada pode haver linhas presas a estes nós que o JOSM não mostra
-    function confirmarAreaBaixada(plano) {
-        const area = ds.getDataSourceArea();
-        const fora = plano.mover.map(m => m.no).concat(plano.apagar).filter(n =>
-            !n.isNew() && (area === null || !area.contains(n.lon(), n.lat()))).length;
-        if (fora === 0) return true;
-        const opcoes = Java.to(["Continuar mesmo assim", "Cancelar"], "java.lang.Object[]");
-        const texto = "<html>Nós fora da área baixada que seriam movidos ou apagados: <b>" + fora + "</b><br><br>"
-            + "Pode haver outras linhas ligadas a eles que não aparecem no mapa.<br>"
-            + "O mais seguro é cancelar e baixar a área antes.</html>";
-        return JOptionPane.showOptionDialog(MainApplication.getMainFrame(), texto,
-            "Fora da área baixada", JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE,
-            null, opcoes, opcoes[1]) === 0;
     }
 
     // --- LÓGICA PRINCIPAL ---
@@ -332,48 +376,246 @@ const ArrayList = Java.type("java.util.ArrayList");
         return;
     }
 
-    const pares = formarPares(antigas, novas);
-
     // Apagar uma nova que é membro de relação deixaria a relação quebrada
-    if (pares.some(p => emRelacao(p.nova))) {
+    if (novas.some(emRelacao)) {
         avisar(["Há linha nova que é membro de relação.",
             "Remova-a da relação antes de substituir."], "warningIcon");
         return;
     }
 
-    const plano = planejar(pares);
-    if (!confirmarAreaBaixada(plano)) return;
-
-    // Tudo em uma única etapa de desfazer
-    const cmds = new ArrayList();
-    plano.mover.forEach(m => {
-        const copia = new Node(m.no);
-        copia.setCoor(m.destino);
-        cmds.add(new ChangeCommand(m.no, copia));
-    });
-    plano.alteracoes.forEach(a => cmds.add(new ChangeNodesCommand(a.way, paraLista(a.nos))));
-    pares.forEach(p => cmds.add(new DeleteCommand(ds, p.nova)));
-    plano.apagar.forEach(n => cmds.add(new DeleteCommand(ds, n)));
-    const etiquetadosMovidos = plano.mover.filter(m => m.no.isTagged()).length;
-    const antigosApagados = plano.apagar.filter(n => !n.isNew()).length;
-    UndoRedoHandler.getInstance().add(new SequenceCommand("Substituir linhas em lote", cmds));
-
-    const linhas = [
-        "Linhas substituídas: <b>" + pares.length + "</b>",
-        "Nós movidos (IDs mantidos): <b>" + plano.mover.length + "</b>",
-        "Nós adicionados (novos): <b>" + plano.adicionados + "</b>",
-        "Nós antigos (com ID) apagados: <b>" + antigosApagados + "</b>"
-    ];
-    const semPar = antigas.length + novas.length - 2 * pares.length;
-    const invertidas = pares.filter(p => p.invertida).length;
-    const conferir = [];
-    if (semPar > 0) conferir.push("Linhas sem par (não alteradas): <b>" + semPar + "</b>");
-    if (invertidas > 0) conferir.push("Linhas com o sentido invertido: <b>" + invertidas + "</b>");
-    if (plano.desligadas > 0) conferir.push("Ligações desfeitas com outras linhas: <b>" + plano.desligadas + "</b>");
-    if (etiquetadosMovidos > 0) conferir.push("Nós com etiqueta movidos: <b>" + etiquetadosMovidos + "</b>");
-    if (plano.soltosComDados > 0) {
-        conferir.push("Nós soltos mantidos (têm etiqueta ou relação): <b>" + plano.soltosComDados + "</b>");
+    // porQuantidade: true = pares pela quantidade de nós; false = pelo traçado mais parecido
+    function calcular(porQuantidade) {
+        const candidatos = compararLinhas(antigas, novas);
+        const parecidos = paresPorTracado(candidatos);
+        const pares = porQuantidade ? paresPorQuantidade(candidatos) : parecidos;
+        // Linhas grandes primeiro, na mesma ordem do panorama
+        pares.sort((x, y) => y.antiga.getRealNodesCount() - x.antiga.getRealNodesCount());
+        const usadas = new Set();
+        pares.forEach(p => { usadas.add(p.antiga); usadas.add(p.nova); });
+        return {
+            pares: pares,
+            plano: planejar(pares),
+            outroTracado: pares.map(p => !parecidos.includes(p)),
+            antigasSemPar: antigas.filter(w => !usadas.has(w)),
+            novasSemPar: novas.filter(w => !usadas.has(w))
+        };
     }
-    if (conferir.length > 0) linhas.push("<b>Confira:</b>");
-    avisar(linhas.concat(conferir), conferir.length > 0 ? "warningIcon" : "informationIcon");
+
+    // Avisos do conjunto, usados no diálogo e na notificação final
+    function avisosGerais(r) {
+        const itens = [];
+        const incluir = (texto, n) => { if (n > 0) itens.push(texto + ": <b>" + n + "</b>"); };
+        incluir("Linhas antigas sem par (não serão substituídas)", r.antigasSemPar.length);
+        incluir("Linhas novas sem par (não serão usadas)", r.novasSemPar.length);
+        incluir("Linhas com o sentido invertido", r.pares.filter(p => p.invertida).length);
+        incluir("Ligações desfeitas com outras linhas", r.plano.desligadas);
+        incluir("Nós com etiqueta movidos", r.plano.etiquetadosMovidos);
+        incluir("Nós soltos mantidos (têm etiqueta ou relação)", r.plano.soltosComDados);
+        return itens;
+    }
+
+    // --- EXECUÇÃO ---
+    function substituir(r) {
+        const plano = r.plano;
+        // Tudo em uma única etapa de desfazer
+        const cmds = new ArrayList();
+        plano.mover.forEach(m => {
+            const copia = new Node(m.no);
+            copia.setCoor(m.destino);
+            cmds.add(new ChangeCommand(m.no, copia));
+        });
+        plano.alteracoes.forEach(a => cmds.add(new ChangeNodesCommand(a.way, paraLista(a.nos))));
+        r.pares.forEach(p => cmds.add(new DeleteCommand(ds, p.nova)));
+        plano.apagar.forEach(n => cmds.add(new DeleteCommand(ds, n)));
+        const linhas = [
+            "Linhas substituídas: <b>" + r.pares.length + "</b>",
+            "Nós antigos mantidos (IDs preservados): <b>" + plano.mantidos + "</b>",
+            "Nós adicionados (novos): <b>" + plano.adicionados + "</b>",
+            "Nós antigos (com ID) apagados: <b>" + plano.antigosApagados + "</b>"
+        ];
+        const conferir = avisosGerais(r).map(t => t.replace("não serão", "não foram"));
+        UndoRedoHandler.getInstance().add(new SequenceCommand("Substituir linhas em lote", cmds));
+        if (conferir.length > 0) linhas.push("<b>Confira:</b>");
+        avisar(linhas.concat(conferir), conferir.length > 0 ? "warningIcon" : "informationIcon");
+    }
+
+    // --- DIÁLOGO DE PANORAMA ---
+    // É modal: os dados não mudam entre a prévia e a execução, e não há ouvintes para limpar
+    // no "reset context" do plugin.
+    const PRINCIPAIS = ["highway", "waterway", "railway", "power", "barrier", "natural", "landuse", "building", "boundary"];
+
+    function descrever(way) {
+        const chavePrincipal = PRINCIPAIS.find(k => way.hasKey(k));
+        return way.get("name") || way.get("ref") ||
+            (chavePrincipal ? chavePrincipal + "=" + way.get(chavePrincipal) : "");
+    }
+
+    function rotuloAntiga(way) {
+        const d = descrever(way);
+        return (d ? d + " " : "") + "(" + way.getUniqueId() + ")";
+    }
+
+    function rotuloNova(way) {
+        const d = descrever(way);
+        return "Nova " + (novas.indexOf(way) + 1) + (d ? " (" + d + ")" : "");
+    }
+
+    function abrirDialogo() {
+        let resultado = null;
+        let linhasTabela = []; // linhas do mapa correspondentes a cada linha da tabela
+        let destacadas = [];
+        const mapa = MainApplication.getMap();
+
+        const dialog = new JDialog(MainApplication.getMainFrame(), "Substituição de linhas em lote", true);
+        dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+
+        const Modelo = Java.extend(DefaultTableModel, { isCellEditable: () => false });
+        const modelo = new Modelo();
+        ["Linha antiga", "Nós", "Linha nova", "Nós", "IDs mantidos", "Nós novos", "IDs apagados", "Situação"]
+            .forEach(c => modelo.addColumn(c));
+        const tabela = new JTable(modelo);
+        tabela.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        tabela.setRowHeight(24);
+        tabela.getTableHeader().setReorderingAllowed(false);
+        tabela.setToolTipText("Clique para destacar o par no mapa; clique duplo para aproximar");
+        const centro = new DefaultTableCellRenderer();
+        centro.setHorizontalAlignment(0);
+        [250, 50, 150, 50, 110, 90, 110, 290].forEach((largura, i) => {
+            const coluna = tabela.getColumnModel().getColumn(i);
+            coluna.setPreferredWidth(largura);
+            if ([1, 3, 4, 5, 6].includes(i)) coluna.setCellRenderer(centro);
+        });
+
+        const resumo = new JLabel();
+        resumo.setBorder(BorderFactory.createEmptyBorder(8, 2, 0, 2));
+
+        const rbQuantidade = new JRadioButton("Quantidade de nós (maior com maior, menor com menor)", true);
+        const rbTracado = new JRadioButton("Traçado mais parecido");
+
+        function destacar(ways) {
+            destacadas.forEach(w => w.setHighlighted(false));
+            destacadas = ways;
+            destacadas.forEach(w => w.setHighlighted(true));
+            if (mapa) mapa.mapView.repaint();
+        }
+
+        function preencher() {
+            resultado = calcular(rbQuantidade.isSelected());
+            const r = resultado, plano = r.plano;
+            destacar([]);
+            modelo.setRowCount(0);
+            linhasTabela = [];
+            const incluir = (valores, ways) => {
+                modelo.addRow(Java.to(valores, "java.lang.Object[]"));
+                linhasTabela.push(ways);
+            };
+            r.pares.forEach((p, i) => {
+                const n = plano.porPar[i], avisos = [];
+                if (r.outroTracado[i]) avisos.push("há par de traçado mais próximo");
+                if (p.invertida) avisos.push("sentido invertido");
+                if (n.desligadas > 0) avisos.push("ligações desfeitas: " + n.desligadas);
+                incluir([rotuloAntiga(p.antiga), p.antiga.getRealNodesCount(),
+                    rotuloNova(p.nova), p.nova.getRealNodesCount(),
+                    n.mantidos, n.adicionados, n.apagados,
+                    avisos.length > 0 ? "Confira: " + avisos.join("; ") : "Será substituída"], [p.antiga, p.nova]);
+            });
+            r.antigasSemPar.forEach(w => incluir([rotuloAntiga(w), w.getRealNodesCount(),
+                "–", "–", "–", "–", "–", "Sem par: não será substituída"], [w]));
+            r.novasSemPar.forEach(w => incluir(["–", "–", rotuloNova(w), w.getRealNodesCount(),
+                "–", "–", "–", "Sem par: não será usada"], [w]));
+
+            const textos = [
+                "Linhas a substituir: <b>" + r.pares.length + "</b> &nbsp;|&nbsp; IDs de nós mantidos: <b>" + plano.mantidos
+                    + "</b> &nbsp;|&nbsp; Nós novos: <b>" + plano.adicionados
+                    + "</b> &nbsp;|&nbsp; Nós com ID que sobram e serão apagados: <b>" + plano.antigosApagados + "</b>"
+            ];
+            const soma = campo => plano.porPar.reduce((t, x) => t + x[campo], 0);
+            if (["mantidos", "adicionados"].some(c => soma(c) !== plano[c]) || soma("apagados") !== plano.antigosApagados) {
+                textos.push("Nós compartilhados aparecem em cada linha da tabela, mas contam uma vez só neste total.");
+            }
+            avisosGerais(r).forEach(t => textos.push(t));
+            if (plano.foraDaArea > 0) {
+                textos.push("<b>Atenção:</b> nós fora da área baixada que serão movidos ou apagados: <b>" + plano.foraDaArea
+                    + "</b>. Pode haver linhas ligadas a eles que não aparecem no mapa.");
+            }
+            resumo.setText("<html>" + textos.join("<br>") + "</html>");
+        }
+
+        tabela.getSelectionModel().addListSelectionListener(() => {
+            const i = tabela.getSelectedRow();
+            destacar(i >= 0 && i < linhasTabela.length ? linhasTabela[i] : []);
+        });
+        const Mouse = Java.extend(MouseAdapter, {
+            mouseClicked: function(e) {
+                const i = tabela.rowAtPoint(e.getPoint());
+                if (e.getClickCount() !== 2 || i < 0 || !mapa) return;
+                const limites = new BoundingXYVisitor();
+                limites.computeBoundingBox(paraLista(linhasTabela[i]));
+                limites.enlargeBoundingBox();
+                mapa.mapView.zoomTo(limites);
+            }
+        });
+        tabela.addMouseListener(new Mouse());
+
+        const ajustarAltura = () => {
+            const altura = Math.min(Math.max(modelo.getRowCount(), 3), 14) * tabela.getRowHeight()
+                + tabela.getTableHeader().getPreferredSize().height + 4;
+            rolagem.setPreferredSize(new Dimension(1105, altura));
+            dialog.pack();
+        };
+        const rolagem = new JScrollPane(tabela);
+
+        const criterios = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        criterios.add(new JLabel("Formar pares por: "));
+        const grupo = new ButtonGroup();
+        [rbQuantidade, rbTracado].forEach(rb => {
+            grupo.add(rb);
+            rb.setPreferredSize(new Dimension(rb.getPreferredSize().width + 20, rb.getPreferredSize().height));
+            criterios.add(rb);
+            rb.addActionListener(() => { preencher(); ajustarAltura(); });
+        });
+        criterios.setBorder(BorderFactory.createEmptyBorder(0, 0, 8, 0));
+
+        function botao(texto, icone, acao) {
+            const b = new JButton(texto);
+            try { b.setIcon(ImageProvider.get("", icone, ImageSizes.SMALLICON)); } catch (e) { /* sem ícone */ }
+            b.setPreferredSize(new Dimension(b.getPreferredSize().width + 10, 30));
+            b.addActionListener(acao);
+            return b;
+        }
+        let confirmado = false;
+        const btnSubstituir = botao("Substituir", "ok", () => { confirmado = true; dialog.dispose(); });
+        const btnCancelar = botao("Cancelar", "cancel", () => dialog.dispose());
+        const botoes = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        botoes.setBorder(BorderFactory.createEmptyBorder(10, 0, 0, 0));
+        botoes.add(btnSubstituir);
+        botoes.add(btnCancelar);
+
+        const sul = new JPanel(new BorderLayout());
+        sul.add(resumo, BorderLayout.CENTER);
+        sul.add(botoes, BorderLayout.SOUTH);
+        const conteudo = new JPanel(new BorderLayout());
+        conteudo.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
+        conteudo.add(criterios, BorderLayout.NORTH);
+        conteudo.add(rolagem, BorderLayout.CENTER);
+        conteudo.add(sul, BorderLayout.SOUTH);
+        dialog.setContentPane(conteudo);
+        dialog.getRootPane().setDefaultButton(btnSubstituir);
+        dialog.getRootPane().registerKeyboardAction(() => dialog.dispose(),
+            KeyStroke.getKeyStroke("ESCAPE"), JComponent.WHEN_IN_FOCUSED_WINDOW);
+
+        try {
+            preencher();
+            ajustarAltura();
+            dialog.setLocationRelativeTo(MainApplication.getMainFrame());
+            dialog.setVisible(true); // espera o diálogo fechar
+        } finally {
+            destacar([]);
+            dialog.dispose();
+        }
+        return confirmado ? resultado : null;
+    }
+
+    const escolhido = abrirDialogo();
+    if (escolhido) substituir(escolhido);
 })();

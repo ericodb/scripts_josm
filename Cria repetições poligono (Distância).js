@@ -51,6 +51,77 @@ function calcular_deslocamento(larg, off, rep, sobrepor_mesmo_lado) {
     }
 }
 
+// --- TAMANHO DO GRUPO NA DIREÇÃO DA CÓPIA ---
+// Menor deslocamento em que a cópia deixa de encostar no grupo. Somando a distância
+// digitada, sobra exatamente esse espaço entre o original e a cópia. Em grupos
+// alinhados é o tamanho da caixa do grupo; em escada é menor, porque cada polígono
+// só esbarra nos que estão no seu caminho, e não na caixa inteira.
+//
+// contornos: listas de [t, v], v na direção da cópia e t no eixo transversal.
+// passos: deslocamentos em t de outras cópias que se movem junto (modo Ambos).
+function tamanho_no_eixo(contornos, passos) {
+    const EPS = 0.01;
+    const formas = contornos.map(function(pts) {
+        const f = { pts: pts, t1: Infinity, t2: -Infinity, v1: Infinity, v2: -Infinity };
+        pts.forEach(function(p) {
+            f.t1 = Math.min(f.t1, p[0]); f.t2 = Math.max(f.t2, p[0]);
+            f.v1 = Math.min(f.v1, p[1]); f.v2 = Math.max(f.v2, p[1]);
+        });
+        return f;
+    });
+
+    // Menor (lado = -1) ou maior (lado = 1) v do contorno na posição t
+    function borda(f, t, lado) {
+        let m = -Infinity;
+        for (let i = 0; i < f.pts.length - 1; i++) {
+            const a = f.pts[i], b = f.pts[i + 1];
+            if (t < Math.min(a[0], b[0]) || t > Math.max(a[0], b[0])) continue;
+            if (a[0] === b[0]) m = Math.max(m, lado * a[1], lado * b[1]);
+            else m = Math.max(m, lado * (a[1] + (b[1] - a[1]) * (t - a[0]) / (b[0] - a[0])));
+        }
+        return lado * m;
+    }
+
+    const por_cima = formas.slice().sort(function(a, b) { return b.v2 - a.v2; });
+    const por_baixo = formas.slice().sort(function(a, b) { return a.v1 - b.v1; });
+    let maior = 0;
+    for (let i = 0; i < por_cima.length; i++) {
+        const a = por_cima[i];
+        if (a.v2 - por_baixo[0].v1 <= maior) break;
+        for (let j = 0; j < por_baixo.length; j++) {
+            const b = por_baixo[j];
+            if (a.v2 - b.v1 <= maior) break;
+            for (let k = 0; k < passos.length; k++) {
+                const d = passos[k];
+                const ini = Math.max(a.t1 + d, b.t1), fim = Math.min(a.t2 + d, b.t2);
+                // Vizinhos que só encostam, ou quase, não estão no caminho um do outro
+                const mesma = a === b && d === 0;
+                const folga = mesma ? 0 : Math.min(0.5, 0.05 * Math.min(a.t2 - a.t1, b.t2 - b.t1));
+                if (fim - ini < folga || (!mesma && folga > 0 && fim - ini <= EPS)) continue;
+
+                const medir = function(t) {
+                    const alto = borda(a, t - d, 1), baixo = borda(b, t, -1);
+                    if (isFinite(alto) && isFinite(baixo)) maior = Math.max(maior, alto - baixo);
+                };
+                if (fim - ini <= 2 * EPS) { medir((ini + fim) / 2); continue; }
+                // A diferença é linear entre vértices: basta medir junto de cada um
+                const em_volta = function(t) {
+                    [t - EPS, t + EPS].forEach(function(x) {
+                        if (x >= ini && x <= fim) medir(x);
+                    });
+                };
+                em_volta(ini); em_volta(fim);
+                a.pts.forEach(function(p) { em_volta(p[0] + d); });
+                b.pts.forEach(function(p) { em_volta(p[0]); });
+            }
+        }
+    }
+    return maior;
+}
+
+// A medida só é refeita quando os polígonos ou os valores mudam, não a cada pintura
+let medida_guardada = { chave: null };
+
 // --- PLANO DAS CÓPIAS ---
 // Calcula onde cada cópia vai ficar, sem alterar nada. A prévia e a criação usam
 // este mesmo plano, então as cópias saem exatamente onde a prévia mostrou.
@@ -96,24 +167,48 @@ function planejar(dataset, par) {
     const ux = dx/dist, uy = dy/dist;
     const nx = -uy, ny = ux;
 
-    // Tamanho do grupo nos dois eixos
-    let min_p = Infinity, max_p = -Infinity, min_a = Infinity, max_a = -Infinity;
-    const posicoes = [];
+    // Contornos em metros: p na perpendicular aos 2 nós, a na direção deles
+    const posicoes = [], metros = {};
     nos.forEach(function(n) {
         let coor = n.getCoor();
         let dxn = (coor.lon() - o1) * m_lon;
         let dyn = (coor.lat() - l1) * m_lat;
-        let p_p = dxn * nx + dyn * ny;
-        let p_a = dxn * ux + dyn * uy;
-        min_p = Math.min(min_p, p_p); max_p = Math.max(max_p, p_p);
-        min_a = Math.min(min_a, p_a); max_a = Math.max(max_a, p_a);
+        metros[n.getUniqueId()] = { p: dxn * nx + dyn * ny, a: dxn * ux + dyn * uy };
         posicoes.push(coor.lat(), coor.lon());
     });
-    const larg = max_p - min_p;
-    const comp = max_a - min_a;
 
     const r_p_max = (par.modo === "Ambos" || par.modo === "Perp") ? par.rep_p : 0;
     const r_a_max = (par.modo === "Ambos" || par.modo === "Para") ? par.rep_a : 0;
+
+    const ids = ways.map(function(w) { return w.getUniqueId(); });
+    const chave_medida = [l1, o1, l2, o2, r_p_max, r_a_max, par.off_p, par.sobrepor].concat(ids, posicoes).join(",");
+    if (medida_guardada.chave !== chave_medida) {
+        const contornos = ways.map(function(w) {
+            const pts = [], wn = w.getNodes();
+            for (let i = 0; i < wn.size(); i++) pts.push(metros[wn.get(i).getUniqueId()]);
+            return pts;
+        });
+        let larg = 0, comp = 0;
+        if (r_p_max > 0) {
+            larg = tamanho_no_eixo(contornos.map(function(c) {
+                return c.map(function(m) { return [m.a, m.p]; });
+            }), [0]);
+        }
+        if (r_a_max > 0) {
+            // No modo Ambos, o bloco já repetido na perpendicular é que avança
+            const passos = [0];
+            for (let k = 1; k <= r_p_max; k++) {
+                const d = calcular_deslocamento(larg, par.off_p, k, par.sobrepor);
+                passos.push(d, -d);
+            }
+            comp = tamanho_no_eixo(contornos.map(function(c) {
+                return c.map(function(m) { return [m.p, m.a]; });
+            }), passos);
+        }
+        medida_guardada = { chave: chave_medida, larg: larg, comp: comp };
+    }
+    const larg = medida_guardada.larg, comp = medida_guardada.comp;
+
     const copias = [];
     for (let rp = 0; rp <= r_p_max; rp++) {
         for (let ra = 0; ra <= r_a_max; ra++) {
@@ -430,7 +525,7 @@ function mostrar_ui() {
     c.gridy = 4; c.insets = new Insets(5, 5, 2, 5);
     main_panel.add(btn_at, c);
     
-    const lbl_hint = new JLabel("<html><div style='font-size: 10px; color: gray;'><i>* A prévia no mapa mostra onde as cópias vão ficar<br>* As cópias só são criadas ao clicar em Aplicar<br>* Valores negativos invertem o lado das cópias</i></div></html>");
+    const lbl_hint = new JLabel("<html><div style='font-size: 10px; color: gray;'><i>* A distância é o espaço livre entre o original e a cópia<br>* A prévia no mapa mostra onde as cópias vão ficar<br>* As cópias só são criadas ao clicar em Aplicar<br>* Valores negativos invertem o lado das cópias</i></div></html>");
     c.gridy = 5; c.insets = new Insets(0, 5, 10, 5);
     main_panel.add(lbl_hint, c);
 

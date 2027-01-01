@@ -295,21 +295,34 @@ const DoubleArray      = Java.type("double[]");
     // Segue o mouse só com trechos horizontais e verticais: quando ele se afasta um degrau
     // da linha atual, faz um canto ali e continua na outra direção. Se bloqueado(ponto) for
     // informado, não faz canto com o mouse ou o próprio canto em ponto bloqueado: segue reto.
+    // Pontos com travado = true (Shift) também seguem reto. Voltar com o mouse até o último
+    // canto desfaz esse canto.
     function criarEscada(pts, degrau, bloqueado) {
         const cantos = [pts[0]];
-        let h = null; // direção do trecho atual (null = ainda indefinida)
+        let h = null;      // direção do trecho atual (null = ainda indefinida)
         let ponta = null;
+        let solto = null;  // posição do mouse, fora da linha, quando o Shift foi solto
         for (let i = 1; i < pts.length; i++) {
             const p = pts[i], c = cantos[cantos.length - 1];
             const dx = Math.abs(p.x - c.x), dy = Math.abs(p.y - c.y);
             if (h === null) {
                 if (Math.max(dx, dy) < degrau) continue;
                 h = dx >= dy;
-            } else if ((h ? dy : dx) >= degrau) {
+            } else if (p.travado) {
+                solto = p;
+            } else if (cantos.length > 1 && (h ? dx : dy) < degrau / 2) {
+                cantos.pop();
+                h = !h;
+                solto = null;
+            } else if ((h ? dy : dx) < degrau) {
+                solto = null; // o mouse está de volta à linha
+            } else if (!solto || Math.abs(h ? p.y - solto.y : p.x - solto.x) >= degrau) {
+                // Ao soltar o Shift, o desvio acumulado não vira degrau: só um novo movimento vira
                 const canto = h ? { x: p.x, y: c.y } : { x: c.x, y: p.y };
                 if (!bloqueado || (!bloqueado(p) && !bloqueado(canto))) {
                     cantos.push(canto);
                     h = !h;
+                    solto = null;
                 }
             }
             const ult = cantos[cantos.length - 1];
@@ -353,7 +366,7 @@ const DoubleArray      = Java.type("double[]");
         }
 
         const plano = criarPlano(traco[0], dir.angulo);
-        const xy = traco.map(plano.paraXY);
+        const xy = traco.map(p => Object.assign(plano.paraXY(p), { travado: p.travado }));
         const pts = escada || reto
             ? criarEscada(xy, TRACO.DEGRAU_PX * mPorPx, reto ? p => naBarreira(plano.paraGeo(p)) : null)
             : simplificar(xy, TRACO.SIMPLIFICA_PX * mPorPx);
@@ -669,7 +682,7 @@ const DoubleArray      = Java.type("double[]");
 
     function registrarPonto(e, mv) {
         const ll = mv.getLatLon(e.getX(), e.getY());
-        const p = { lat: ll.lat(), lon: ll.lon() };
+        const p = { lat: ll.lat(), lon: ll.lon(), travado: e.isShiftDown() };
         tracoAtual.push(p);
         if (rastroAtual) rastroAtual.adicionar(p);
         else rastroAtual = criarRastro(MainApplication.getLayerManager().getEditDataSet(), p);
@@ -756,7 +769,7 @@ const DoubleArray      = Java.type("double[]");
                 btnTraco.setSelected(false);
             },
             getModeHelpText: function () {
-                return "Clique, contorne em degraus e clique para cortar, ou arraste à mão livre. Esc ou botão direito cancela.";
+                return "Clique, contorne em degraus e clique para cortar (Shift mantém a linha reta), ou arraste à mão livre. Esc ou botão direito cancela.";
             },
             // Duas formas de desenhar: arrastar e soltar (mão livre) ou
             // clicar, mover sem segurar e clicar de novo (escada)
@@ -849,7 +862,8 @@ const DoubleArray      = Java.type("double[]");
     const btnTraco = new JToggleButton("Traço livre", ImageProvider.getIfAvailable("mapmode", "rope"));
     btnTraco.setToolTipText("<html>Desenhe a parte a subtrair. O corte vale para todos os polígonos<br>" +
         "por onde o traço passa, destacados em laranja.<br>" +
-        "• Escada: clique, mova o mouse e clique de novo para cortar<br>" +
+        "• Escada: clique, mova o mouse e clique de novo para cortar.<br>" +
+        "&nbsp;&nbsp;Segure Shift para manter a linha reta; volte com o mouse para desfazer um degrau.<br>" +
         "• Mão livre: arraste e solte<br>" +
         "Esc ou botão direito cancela o desenho e permite recomeçar.</html>");
     const rowBtnTraco = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 0));

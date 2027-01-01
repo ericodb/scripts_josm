@@ -1,8 +1,8 @@
 "use strict";
 
 // Substitui a geometria de linhas antigas (com ID) pela de linhas novas (sem ID), em lote.
-// Selecione as antigas e as novas e execute. O diálogo mostra os pares e o que acontece com os nós
-// antes de alterar qualquer coisa. Cada antiga recebe a geometria da nova do seu par e mantém ID,
+// Execute e selecione as antigas e as novas. O painel fica aberto, acompanha a seleção e mostra os pares
+// e o que acontecerá com os nós antes de alterar qualquer coisa. Cada antiga recebe a geometria da nova do seu par e mantém ID,
 // etiquetas e relações. A nova é apagada.
 
 // --- IMPORTAÇÕES ---
@@ -34,7 +34,11 @@ const BorderFactory = Java.type("javax.swing.BorderFactory");
 const BorderLayout = Java.type("java.awt.BorderLayout");
 const FlowLayout = Java.type("java.awt.FlowLayout");
 const Dimension = Java.type("java.awt.Dimension");
-const MouseAdapter = Java.type("java.awt.event.MouseAdapter");
+const Timer = Java.type("javax.swing.Timer");
+const SelectionEventManager = Java.type("org.openstreetmap.josm.data.osm.event.SelectionEventManager");
+const DatasetEventManager = Java.type("org.openstreetmap.josm.data.osm.event.DatasetEventManager");
+const FireMode = Java.type("org.openstreetmap.josm.data.osm.event.DatasetEventManager$FireMode");
+const DataSetListenerAdapter = Java.type("org.openstreetmap.josm.data.osm.event.DataSetListenerAdapter");
 const Color = Java.type("java.awt.Color");
 const ImageProvider = Java.type("org.openstreetmap.josm.tools.ImageProvider");
 const ImageSizes = Java.type("org.openstreetmap.josm.tools.ImageProvider$ImageSizes");
@@ -42,7 +46,20 @@ const BoundingXYVisitor = Java.type("org.openstreetmap.josm.data.osm.visitor.Bou
 const ArrayList = Java.type("java.util.ArrayList");
 
 (function() {
-    const ds = MainApplication.getLayerManager().getEditDataSet();
+    // Uma execução anterior ainda aberta é fechada antes
+    if (typeof globalThis.scriptCleanup === "function") {
+        try { globalThis.scriptCleanup(); } catch (e) { /* já fechada */ }
+    }
+
+    const MouseListener = Java.extend(Java.type("java.awt.event.MouseAdapter"));
+    const WindowListener = Java.extend(Java.type("java.awt.event.WindowAdapter"));
+    const SelectionListener = Java.extend(Java.type("org.openstreetmap.josm.data.osm.DataSelectionListener"));
+    const LayerListener = Java.extend(Java.type("org.openstreetmap.josm.gui.layer.MainLayerManager$ActiveLayerChangeListener"));
+    const DadosListener = Java.extend(Java.type("org.openstreetmap.josm.data.osm.event.DataSetListenerAdapter$Listener"));
+    const Modelo = Java.extend(DefaultTableModel);
+
+    // Camada e seleção atuais, relidas a cada atualização do painel
+    let ds = null, antigas = [], novas = [];
 
     // --- FUNÇÕES AUXILIARES ---
 
@@ -167,15 +184,19 @@ const ArrayList = Java.type("java.util.ArrayList");
     // A antiga com mais nós fica com a nova com mais nós, e assim por diante.
     // Entre linhas com a mesma quantidade, vale o traçado mais parecido.
     function paresPorQuantidade(candidatos) {
+        const porNos = (x, y) => y.getRealNodesCount() - x.getRealNodesCount();
+        const filaAntigas = antigas.slice().sort(porNos), filaNovas = novas.slice().sort(porNos);
+        const doTopo = fila => new Set(fila.filter(w => w.getRealNodesCount() === fila[0].getRealNodesCount()));
+        const tirar = (fila, w) => fila.splice(fila.indexOf(w), 1);
         const pares = [];
-        let restantes = candidatos;
-        while (restantes.length > 0) {
-            const maiorAntiga = restantes.reduce((m, c) => Math.max(m, c.antiga.getRealNodesCount()), 0);
-            const maiorNova = restantes.reduce((m, c) => Math.max(m, c.nova.getRealNodesCount()), 0);
-            const par = restantes.find(c =>
-                c.antiga.getRealNodesCount() === maiorAntiga && c.nova.getRealNodesCount() === maiorNova);
-            pares.push(par);
-            restantes = restantes.filter(c => c.antiga !== par.antiga && c.nova !== par.nova);
+        while (filaAntigas.length > 0 && filaNovas.length > 0) {
+            const maioresAntigas = doTopo(filaAntigas), maioresNovas = doTopo(filaNovas);
+            paresPorTracado(candidatos.filter(c => maioresAntigas.has(c.antiga) && maioresNovas.has(c.nova)))
+                .forEach(par => {
+                    pares.push(par);
+                    tirar(filaAntigas, par.antiga);
+                    tirar(filaNovas, par.nova);
+                });
         }
         return pares;
     }
@@ -359,28 +380,27 @@ const ArrayList = Java.type("java.util.ArrayList");
     }
 
     // --- LÓGICA PRINCIPAL ---
-    if (!ds) {
-        avisar(["Nenhuma camada de edição ativa."], "errorIcon");
-        return;
-    }
-
-    const antigas = [], novas = [];
-    paraArray(ds.getSelectedWays()).forEach(w => {
-        if (w.isDeleted() || w.hasIncompleteNodes() || w.getNodesCount() < 2) return;
-        if (w.isNew()) novas.push(w);
-        else antigas.push(w);
-    });
-
-    if (antigas.length === 0 || novas.length === 0) {
-        avisar(["Selecione linhas antigas (com ID) e novas (sem ID)."], "warningIcon");
-        return;
-    }
-
-    // Apagar uma nova que é membro de relação deixaria a relação quebrada
-    if (novas.some(emRelacao)) {
-        avisar(["Há linha nova que é membro de relação.",
-            "Remova-a da relação antes de substituir."], "warningIcon");
-        return;
+    // Lê a camada e a seleção; devolve o que impede a substituição, ou null
+    function lerSelecao() {
+        ds = MainApplication.getLayerManager().getEditDataSet();
+        antigas = [];
+        novas = [];
+        if (!ds) return "Nenhuma camada de edição ativa.";
+        paraArray(ds.getSelectedWays()).forEach(w => {
+            if (w.isDeleted() || w.hasIncompleteNodes() || w.getNodesCount() < 2) return;
+            if (w.isNew()) novas.push(w);
+            else antigas.push(w);
+        });
+        if (antigas.length === 0 && novas.length === 0) return "Selecione linhas antigas (com ID) e novas (sem ID).";
+        if (antigas.length === 0) return "Selecione também as linhas antigas (com ID).";
+        if (novas.length === 0) return "Selecione também as linhas novas (sem ID).";
+        // O cálculo se repete a cada mudança na seleção; uma seleção enorme travaria o JOSM
+        if (antigas.length * novas.length > 90000) return "Seleção grande demais. Selecione menos linhas por vez.";
+        // Apagar uma nova que é membro de relação deixaria a relação quebrada
+        if (novas.some(emRelacao)) {
+            return "Há linha nova que é membro de relação.<br>Remova-a da relação antes de substituir.";
+        }
+        return null;
     }
 
     // porQuantidade: true = pares pela quantidade de nós; false = pelo traçado mais parecido
@@ -439,9 +459,7 @@ const ArrayList = Java.type("java.util.ArrayList");
         avisar(linhas.concat(conferir), conferir.length > 0 ? "warningIcon" : "informationIcon");
     }
 
-    // --- DIÁLOGO DE PANORAMA ---
-    // É modal: os dados não mudam entre a prévia e a execução, e não há ouvintes para limpar
-    // no "reset context" do plugin.
+    // --- PAINEL ---
     const PRINCIPAIS = ["highway", "waterway", "railway", "power", "barrier", "natural", "landuse", "building", "boundary"];
 
     function descrever(way) {
@@ -460,162 +478,228 @@ const ArrayList = Java.type("java.util.ArrayList");
         return "Nova " + (novas.indexOf(way) + 1) + (d ? " (" + d + ")" : "");
     }
 
-    function abrirDialogo() {
-        let resultado = null;
-        let linhasTabela = []; // linhas do mapa correspondentes a cada linha da tabela
-        let destacadas = [];
+    const LIMITE_LINHAS = 300; // linhas mostradas na tabela
+    let resultado = null;      // o que o painel está mostrando; null = nada a substituir
+    let linhasTabela = [];     // ways correspondentes a cada linha da tabela
+    let destacadas = [];
+    let encerrado = false;
+
+    const dialog = new JDialog(MainApplication.getMainFrame(), "Substituição de linhas em lote", false);
+    dialog.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE); // quem fecha é encerrar()
+
+    const modelo = new Modelo({ isCellEditable: () => false });
+    const COLUNAS = [["Linha antiga", 165], ["Nós", 40], ["Linha nova", 110], ["Nós", 40], ["IDs apagados", 110],
+        ["IDs mantidos", 110], ["Nós novos", 80], ["Situação", 330]];
+    COLUNAS.forEach(c => modelo.addColumn(c[0]));
+    const tabela = new JTable(modelo);
+    tabela.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+    tabela.setAutoResizeMode(JTable.AUTO_RESIZE_OFF); // colunas mantêm a largura; o resto fica na rolagem
+    tabela.setRowHeight(24);
+    tabela.getTableHeader().setReorderingAllowed(false);
+    tabela.setToolTipText("Clique para destacar o par no mapa; clique duplo para aproximar");
+    const centro = new DefaultTableCellRenderer();
+    centro.setHorizontalAlignment(0);
+    COLUNAS.forEach((c, i) => {
+        const coluna = tabela.getColumnModel().getColumn(i);
+        coluna.setPreferredWidth(c[1]);
+        if ([1, 3, 4, 5, 6].includes(i)) coluna.setCellRenderer(centro);
+    });
+    const rolagem = new JScrollPane(tabela);
+    rolagem.setPreferredSize(new Dimension(480, 200));
+
+    const resumo = new JLabel();
+    resumo.setBorder(BorderFactory.createEmptyBorder(8, 2, 0, 2));
+    resumo.setVerticalAlignment(1); // no alto
+
+    const rbQuantidade = new JRadioButton("Quantidade de nós", true);
+    rbQuantidade.setToolTipText("Maior com maior, menor com menor; em caso de empate, o traçado mais parecido");
+    const rbTracado = new JRadioButton("Traçado mais parecido");
+
+    function botao(texto, icone, acao) {
+        const b = new JButton(texto);
+        try { b.setIcon(ImageProvider.get("", icone, ImageSizes.SMALLICON)); } catch (e) { /* sem ícone */ }
+        b.setPreferredSize(new Dimension(b.getPreferredSize().width + 10, 30));
+        b.addActionListener(acao);
+        return b;
+    }
+    const btnSubstituir = botao("Substituir", "ok", () => confirmar());
+    const btnFechar = botao("Fechar", "cancel", () => encerrar());
+
+    function destacar(ways) {
+        destacadas.forEach(w => { try { w.setHighlighted(false); } catch (e) { /* camada removida */ } });
+        destacadas = ways;
+        destacadas.forEach(w => w.setHighlighted(true));
         const mapa = MainApplication.getMap();
-
-        const dialog = new JDialog(MainApplication.getMainFrame(), "Substituição de linhas em lote", true);
-        dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
-
-        const Modelo = Java.extend(DefaultTableModel, { isCellEditable: () => false });
-        const modelo = new Modelo();
-        ["Linha antiga", "Nós", "Linha nova", "Nós", "IDs mantidos", "Nós novos", "IDs apagados", "Situação"]
-            .forEach(c => modelo.addColumn(c));
-        const tabela = new JTable(modelo);
-        tabela.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        tabela.setRowHeight(24);
-        tabela.getTableHeader().setReorderingAllowed(false);
-        tabela.setToolTipText("Clique para destacar o par no mapa; clique duplo para aproximar");
-        const centro = new DefaultTableCellRenderer();
-        centro.setHorizontalAlignment(0);
-        [250, 50, 150, 50, 110, 90, 110, 290].forEach((largura, i) => {
-            const coluna = tabela.getColumnModel().getColumn(i);
-            coluna.setPreferredWidth(largura);
-            if ([1, 3, 4, 5, 6].includes(i)) coluna.setCellRenderer(centro);
-        });
-
-        const resumo = new JLabel();
-        resumo.setBorder(BorderFactory.createEmptyBorder(8, 2, 0, 2));
-
-        const rbQuantidade = new JRadioButton("Quantidade de nós (maior com maior, menor com menor)", true);
-        const rbTracado = new JRadioButton("Traçado mais parecido");
-
-        function destacar(ways) {
-            destacadas.forEach(w => w.setHighlighted(false));
-            destacadas = ways;
-            destacadas.forEach(w => w.setHighlighted(true));
-            if (mapa) mapa.mapView.repaint();
-        }
-
-        function preencher() {
-            resultado = calcular(rbQuantidade.isSelected());
-            const r = resultado, plano = r.plano;
-            destacar([]);
-            modelo.setRowCount(0);
-            linhasTabela = [];
-            const incluir = (valores, ways) => {
-                modelo.addRow(Java.to(valores, "java.lang.Object[]"));
-                linhasTabela.push(ways);
-            };
-            r.pares.forEach((p, i) => {
-                const n = plano.porPar[i], avisos = [];
-                if (r.outroTracado[i]) avisos.push("há par de traçado mais próximo");
-                if (p.invertida) avisos.push("sentido invertido");
-                if (n.desligadas > 0) avisos.push("ligações desfeitas: " + n.desligadas);
-                incluir([rotuloAntiga(p.antiga), p.antiga.getRealNodesCount(),
-                    rotuloNova(p.nova), p.nova.getRealNodesCount(),
-                    n.mantidos, n.adicionados, n.apagados,
-                    avisos.length > 0 ? "Confira: " + avisos.join("; ") : "Será substituída"], [p.antiga, p.nova]);
-            });
-            r.antigasSemPar.forEach(w => incluir([rotuloAntiga(w), w.getRealNodesCount(),
-                "–", "–", "–", "–", "–", "Sem par: não será substituída"], [w]));
-            r.novasSemPar.forEach(w => incluir(["–", "–", rotuloNova(w), w.getRealNodesCount(),
-                "–", "–", "–", "Sem par: não será usada"], [w]));
-
-            const textos = [
-                "Linhas a substituir: <b>" + r.pares.length + "</b> &nbsp;|&nbsp; IDs de nós mantidos: <b>" + plano.mantidos
-                    + "</b> &nbsp;|&nbsp; Nós novos: <b>" + plano.adicionados
-                    + "</b> &nbsp;|&nbsp; Nós com ID que sobram e serão apagados: <b>" + plano.antigosApagados + "</b>"
-            ];
-            const soma = campo => plano.porPar.reduce((t, x) => t + x[campo], 0);
-            if (["mantidos", "adicionados"].some(c => soma(c) !== plano[c]) || soma("apagados") !== plano.antigosApagados) {
-                textos.push("Nós compartilhados aparecem em cada linha da tabela, mas contam uma vez só neste total.");
-            }
-            avisosGerais(r).forEach(t => textos.push(t));
-            if (plano.foraDaArea > 0) {
-                textos.push("<b>Atenção:</b> nós fora da área baixada que serão movidos ou apagados: <b>" + plano.foraDaArea
-                    + "</b>. Pode haver linhas ligadas a eles que não aparecem no mapa.");
-            }
-            resumo.setText("<html>" + textos.join("<br>") + "</html>");
-        }
-
-        tabela.getSelectionModel().addListSelectionListener(() => {
-            const i = tabela.getSelectedRow();
-            destacar(i >= 0 && i < linhasTabela.length ? linhasTabela[i] : []);
-        });
-        const Mouse = Java.extend(MouseAdapter, {
-            mouseClicked: function(e) {
-                const i = tabela.rowAtPoint(e.getPoint());
-                if (e.getClickCount() !== 2 || i < 0 || !mapa) return;
-                const limites = new BoundingXYVisitor();
-                limites.computeBoundingBox(paraLista(linhasTabela[i]));
-                limites.enlargeBoundingBox();
-                mapa.mapView.zoomTo(limites);
-            }
-        });
-        tabela.addMouseListener(new Mouse());
-
-        const ajustarAltura = () => {
-            const altura = Math.min(Math.max(modelo.getRowCount(), 3), 14) * tabela.getRowHeight()
-                + tabela.getTableHeader().getPreferredSize().height + 4;
-            rolagem.setPreferredSize(new Dimension(1105, altura));
-            dialog.pack();
-        };
-        const rolagem = new JScrollPane(tabela);
-
-        const criterios = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
-        criterios.add(new JLabel("Formar pares por: "));
-        const grupo = new ButtonGroup();
-        [rbQuantidade, rbTracado].forEach(rb => {
-            grupo.add(rb);
-            rb.setPreferredSize(new Dimension(rb.getPreferredSize().width + 20, rb.getPreferredSize().height));
-            criterios.add(rb);
-            rb.addActionListener(() => { preencher(); ajustarAltura(); });
-        });
-        criterios.setBorder(BorderFactory.createEmptyBorder(0, 0, 8, 0));
-
-        function botao(texto, icone, acao) {
-            const b = new JButton(texto);
-            try { b.setIcon(ImageProvider.get("", icone, ImageSizes.SMALLICON)); } catch (e) { /* sem ícone */ }
-            b.setPreferredSize(new Dimension(b.getPreferredSize().width + 10, 30));
-            b.addActionListener(acao);
-            return b;
-        }
-        let confirmado = false;
-        const btnSubstituir = botao("Substituir", "ok", () => { confirmado = true; dialog.dispose(); });
-        const btnCancelar = botao("Cancelar", "cancel", () => dialog.dispose());
-        const botoes = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        botoes.setBorder(BorderFactory.createEmptyBorder(10, 0, 0, 0));
-        botoes.add(btnSubstituir);
-        botoes.add(btnCancelar);
-
-        const sul = new JPanel(new BorderLayout());
-        sul.add(resumo, BorderLayout.CENTER);
-        sul.add(botoes, BorderLayout.SOUTH);
-        const conteudo = new JPanel(new BorderLayout());
-        conteudo.setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
-        conteudo.add(criterios, BorderLayout.NORTH);
-        conteudo.add(rolagem, BorderLayout.CENTER);
-        conteudo.add(sul, BorderLayout.SOUTH);
-        dialog.setContentPane(conteudo);
-        dialog.getRootPane().setDefaultButton(btnSubstituir);
-        dialog.getRootPane().registerKeyboardAction(() => dialog.dispose(),
-            KeyStroke.getKeyStroke("ESCAPE"), JComponent.WHEN_IN_FOCUSED_WINDOW);
-
-        try {
-            preencher();
-            ajustarAltura();
-            dialog.setLocationRelativeTo(MainApplication.getMainFrame());
-            dialog.setVisible(true); // espera o diálogo fechar
-        } finally {
-            destacar([]);
-            dialog.dispose();
-        }
-        return confirmado ? resultado : null;
+        if (mapa) mapa.mapView.repaint();
     }
 
-    const escolhido = abrirDialogo();
-    if (escolhido) substituir(escolhido);
+    function textosResumo(r) {
+        const plano = r.plano;
+        const textos = [
+            "Linhas a substituir: <b>" + r.pares.length + "</b>",
+            "Nós com ID que sobram e serão apagados: <b>" + plano.antigosApagados + "</b>",
+            "IDs de nós mantidos: <b>" + plano.mantidos + "</b> &nbsp;|&nbsp; Nós novos: <b>" + plano.adicionados + "</b>"
+        ];
+        const soma = campo => plano.porPar.reduce((t, x) => t + x[campo], 0);
+        if (soma("mantidos") !== plano.mantidos || soma("adicionados") !== plano.adicionados
+            || soma("apagados") !== plano.antigosApagados) {
+            textos.push("<i>Nós compartilhados contam uma vez só nestes totais.</i>");
+        }
+        avisosGerais(r).forEach(t => textos.push(t));
+        if (plano.foraDaArea > 0) {
+            textos.push("<b>Atenção:</b> nós fora da área baixada, movidos ou apagados: <b>" + plano.foraDaArea + "</b>",
+                "Pode haver linhas ligadas a eles que não aparecem no mapa.");
+        }
+        return textos;
+    }
+
+    // Relê a seleção e refaz a tabela e o resumo
+    function atualizar() {
+        if (encerrado) return;
+        espera.stop();
+        const impedimento = lerSelecao();
+        const r = impedimento
+            ? { pares: [], antigasSemPar: antigas, novasSemPar: novas }
+            : calcular(rbQuantidade.isSelected());
+        resultado = impedimento ? null : r;
+
+        destacar([]);
+        linhasTabela = [];
+        modelo.setRowCount(0);
+        const incluir = (valores, ways) => {
+            if (linhasTabela.length >= LIMITE_LINHAS) return;
+            linhasTabela.push(ways);
+            modelo.addRow(Java.to(valores, "java.lang.Object[]"));
+        };
+        r.pares.forEach((p, i) => {
+            const n = r.plano.porPar[i], avisos = [];
+            if (r.outroTracado[i]) avisos.push("há par de traçado mais próximo");
+            if (p.invertida) avisos.push("sentido invertido");
+            if (n.desligadas > 0) avisos.push("ligações desfeitas: " + n.desligadas);
+            incluir([rotuloAntiga(p.antiga), p.antiga.getRealNodesCount(),
+                rotuloNova(p.nova), p.nova.getRealNodesCount(),
+                n.apagados, n.mantidos, n.adicionados,
+                avisos.length > 0 ? "Confira: " + avisos.join("; ") : "Será substituída"], [p.antiga, p.nova]);
+        });
+        const semPar = impedimento ? "–" : "sem par";
+        r.antigasSemPar.forEach(w => incluir([rotuloAntiga(w), w.getRealNodesCount(), semPar, "–", "–", "–", "–",
+            impedimento ? "–" : "Não será substituída"], [w]));
+        r.novasSemPar.forEach(w => incluir([semPar, "–", rotuloNova(w), w.getRealNodesCount(), "–", "–", "–",
+            impedimento ? "–" : "Não será usada"], [w]));
+
+        const textos = impedimento
+            ? [impedimento, "Selecionadas: <b>" + antigas.length + "</b> com ID e <b>" + novas.length + "</b> sem ID"]
+            : textosResumo(r);
+        const total = r.pares.length + r.antigasSemPar.length + r.novasSemPar.length;
+        if (total > LIMITE_LINHAS) textos.push("A tabela mostra só as primeiras " + LIMITE_LINHAS + " linhas de " + total + ".");
+        resumo.setText("<html>" + textos.join("<br>") + "</html>");
+        btnSubstituir.setEnabled(!impedimento);
+
+        // O painel só cresce, e só se o texto não couber, para não ficar mudando de tamanho
+        if (dialog.isShowing()) {
+            const ideal = dialog.getPreferredSize();
+            if (ideal.height > dialog.getHeight()) dialog.setSize(dialog.getWidth(), ideal.height);
+            dialog.validate();
+        }
+    }
+
+    function confirmar() {
+        atualizar(); // garante que a substituição usa a seleção e os dados deste instante
+        if (resultado) {
+            const r = resultado;
+            destacar([]);
+            substituir(r);
+        }
+    }
+
+    // Várias mudanças seguidas resultam em uma atualização só
+    const espera = new Timer(150, () => atualizar());
+    espera.setRepeats(false);
+    function pedir() {
+        if (!encerrado) espera.restart();
+    }
+
+    const ouveSelecao = new SelectionListener({ selectionChanged: () => pedir() });
+    const ouveCamada = new LayerListener({ activeOrEditLayerChanged: () => pedir() });
+    const ouveDados = new DataSetListenerAdapter(new DadosListener({ processDatasetEvent: () => pedir() }));
+
+    function encerrar() {
+        if (encerrado) return;
+        encerrado = true;
+        espera.stop();
+        try { SelectionEventManager.getInstance().removeSelectionListener(ouveSelecao); } catch (e) { /* já removido */ }
+        try { DatasetEventManager.getInstance().removeDatasetListener(ouveDados); } catch (e) { /* já removido */ }
+        try { MainApplication.getLayerManager().removeActiveLayerChangeListener(ouveCamada); } catch (e) { /* já removido */ }
+        try { destacar([]); } catch (e) { /* mapa já fechado */ }
+        // Sem os ouvintes antes do dispose: o "janela fechada" chega depois e, com o contexto
+        // do plugin já cancelado, derrubaria o JOSM
+        try { [...dialog.getWindowListeners()].forEach(o => dialog.removeWindowListener(o)); } catch (e) { /* segue */ }
+        try { dialog.dispose(); } catch (e) { /* já fechada */ }
+        if (globalThis.scriptCleanup === encerrar) globalThis.scriptCleanup = null;
+    }
+
+    tabela.getSelectionModel().addListSelectionListener(() => {
+        const i = tabela.getSelectedRow();
+        destacar(i >= 0 && i < linhasTabela.length ? linhasTabela[i] : []);
+    });
+    tabela.addMouseListener(new MouseListener({
+        mouseClicked: function(e) {
+            const i = tabela.rowAtPoint(e.getPoint());
+            const mapa = MainApplication.getMap();
+            if (e.getClickCount() !== 2 || i < 0 || !mapa) return;
+            const limites = new BoundingXYVisitor();
+            limites.computeBoundingBox(paraLista(linhasTabela[i]));
+            limites.enlargeBoundingBox();
+            mapa.mapView.zoomTo(limites);
+        }
+    }));
+
+    const criterios = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+    criterios.setBorder(BorderFactory.createEmptyBorder(0, 0, 8, 0));
+    criterios.add(new JLabel("Pares por: "));
+    const grupo = new ButtonGroup();
+    [rbQuantidade, rbTracado].forEach(rb => {
+        grupo.add(rb);
+        // Folga para o texto não sair cortado no Windows
+        rb.setPreferredSize(new Dimension(rb.getPreferredSize().width + 12, rb.getPreferredSize().height));
+        rb.addActionListener(() => atualizar());
+        criterios.add(rb);
+    });
+    const botoes = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+    botoes.setBorder(BorderFactory.createEmptyBorder(10, 0, 0, 0));
+    botoes.add(btnSubstituir);
+    botoes.add(btnFechar);
+    const sul = new JPanel(new BorderLayout());
+    sul.add(resumo, BorderLayout.CENTER);
+    sul.add(botoes, BorderLayout.SOUTH);
+    const conteudo = new JPanel(new BorderLayout());
+    conteudo.setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+    conteudo.add(criterios, BorderLayout.NORTH);
+    conteudo.add(rolagem, BorderLayout.CENTER);
+    conteudo.add(sul, BorderLayout.SOUTH);
+    dialog.setContentPane(conteudo);
+    dialog.getRootPane().setDefaultButton(btnSubstituir);
+    dialog.getRootPane().registerKeyboardAction(() => encerrar(),
+        KeyStroke.getKeyStroke("ESCAPE"), JComponent.WHEN_IN_FOCUSED_WINDOW);
+    dialog.addWindowListener(new WindowListener({ windowClosing: () => encerrar() }));
+
+    SelectionEventManager.getInstance().addSelectionListenerForEdt(ouveSelecao);
+    DatasetEventManager.getInstance().addDatasetListener(ouveDados, FireMode.IN_EDT_CONSOLIDATED);
+    MainApplication.getLayerManager().addActiveLayerChangeListener(ouveCamada);
+    globalThis.scriptCleanup = encerrar;
+    // "Reset context" do plugin: fecha o painel e solta os ouvintes antes de o contexto morrer
+    if (typeof __josmContextResetHooks__ !== "undefined") __josmContextResetHooks__.register(encerrar);
+    if (typeof josmContextResetHooks !== "undefined") josmContextResetHooks.register(encerrar);
+
+    atualizar();
+    dialog.pack();
+    // Canto superior direito do mapa, para não cobrir o centro
+    const mapaInicial = MainApplication.getMap();
+    if (mapaInicial && mapaInicial.mapView.isShowing()) {
+        const canto = mapaInicial.mapView.getLocationOnScreen();
+        dialog.setLocation(Math.max(canto.x, canto.x + mapaInicial.mapView.getWidth() - dialog.getWidth() - 10), canto.y + 10);
+    } else {
+        dialog.setLocationRelativeTo(MainApplication.getMainFrame());
+    }
+    dialog.setVisible(true);
 })();

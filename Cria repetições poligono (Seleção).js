@@ -32,7 +32,6 @@ const Color          = Java.type("java.awt.Color");
 const BasicStroke    = Java.type("java.awt.BasicStroke");
 const RenderingHints = Java.type("java.awt.RenderingHints");
 const Path2D         = Java.type("java.awt.geom.Path2D$Double");
-const Ellipse2D      = Java.type("java.awt.geom.Ellipse2D$Double");
 const ArrayList      = Java.type("java.util.ArrayList");
 const SwingUtilities  = Java.type("javax.swing.SwingUtilities");
 const WindowAdapter   = Java.extend(Java.type("java.awt.event.WindowAdapter"));
@@ -41,7 +40,7 @@ const WindowAdapter   = Java.extend(Java.type("java.awt.event.WindowAdapter"));
 let dialog         = null;   // JDialog não-modal
 let sourceDs       = null;   // DataSet da camada na abertura
 let spinner        = null;   // quantidade de cópias
-let mapView        = null;   // mapa onde a seta é desenhada
+let mapView        = null;   // mapa onde a prévia é desenhada
 let aplicados      = [];     // { cmd, n } de cada Aplicar da sessão
 let layerListener  = null;
 let isCleanedUp    = false;
@@ -57,7 +56,7 @@ const cleanup = function() {
         layerListener = null;
     }
     if (mapView !== null) {
-        try { mapView.removeTemporaryLayer(pintorSeta); mapView.repaint(); } catch (e) {}
+        try { mapView.removeTemporaryLayer(pintorPrevia); mapView.repaint(); } catch (e) {}
         mapView = null;
     }
     sourceDs = null;
@@ -160,58 +159,49 @@ function quantidade() {
     return parseInt(String(spinner.getValue()), 10);
 }
 
-// Seta no mapa
-// Sai do 2º polígono e vai até a última cópia, com uma ponta no centro de cada cópia.
+// Prévia no mapa
+// Contorno de cada cópia, na posição exata em que será criada.
 // É recalculada a cada pintura, então acompanha a seleção, as edições e o zoom.
-function desenharSeta(g, mv) {
+function desenharPrevia(g, mv) {
     const layer = MainApplication.getLayerManager().getEditLayer();
     if (sourceDs === null || !layer || layer.data !== sourceDs) return;
     const sel = lerSelecao(sourceDs);
     if (sel.erro) return;
 
-    const v   = calcularVetor(sel.ways);
+    const v = calcularVetor(sel.ways);
+    if (Math.hypot(v.dx, v.dy) < 1e-3) return;
     const num = parseInt(String(spinner.getValue()), 10);
-    const p0  = mv.getPoint2D(new EastNorth(v.cx, v.cy));
-    const p1  = mv.getPoint2D(new EastNorth(v.cx + v.dx, v.cy + v.dy));
-    const x0  = p0.getX(), y0 = p0.getY();
-    const passo = Math.hypot(p1.getX() - x0, p1.getY() - y0); // pixels entre cópias
-    if (!(passo > 0.01)) return;
-    const ux = (p1.getX() - x0) / passo, uy = (p1.getY() - y0) / passo;
-    const comprimento = passo * num;
 
-    // Ponta e traço encolhem junto com o mapa ao afastar o zoom
-    const TAM = Math.max(4, Math.min(16, passo * 0.35));
-    const escala = TAM / 16;
     const forma = new Path2D();
-    const ponta = function (d) {
-        const x = x0 + ux * d, y = y0 + uy * d;
-        const bx = x - ux * TAM, by = y - uy * TAM, m = TAM * 0.6;
-        forma.moveTo(bx - uy * m, by + ux * m);
-        forma.lineTo(x, y);
-        forma.lineTo(bx + uy * m, by - ux * m);
-    };
-    forma.moveTo(x0, y0);
-    forma.lineTo(x0 + ux * comprimento, y0 + uy * comprimento);
-    ponta(comprimento);
-    if (passo >= 8) for (let i = 1; i < num; i++) ponta(passo * i);
+    geometria(sel.ways[1]).pts.forEach(function (p, i) {
+        const q = mv.getPoint2D(new EastNorth(p[0], p[1]));
+        if (i === 0) forma.moveTo(q.getX(), q.getY()); else forma.lineTo(q.getX(), q.getY());
+    });
+    forma.closePath();
+
+    // Deslocamento de uma cópia para a seguinte, em pixels
+    const p0 = mv.getPoint2D(new EastNorth(v.cx, v.cy));
+    const p1 = mv.getPoint2D(new EastNorth(v.cx + v.dx, v.cy + v.dy));
+    const px = p1.getX() - p0.getX(), py = p1.getY() - p0.getY();
 
     g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-    // Contorno escuro por baixo, para aparecer sobre qualquer imagem de fundo
-    [[7 * escala, new Color(0, 0, 0, 170)], [3 * escala, new Color(0, 220, 255)]].forEach(function (c) {
-        g.setColor(c[1]);
-        // fround: o Java só aceita aqui números que caibam exatamente em float
-        g.setStroke(new BasicStroke(Math.fround(c[0]), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+    g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+    g.setStroke(new BasicStroke(2));
+    const linha = new Color(0, 220, 255), fundo = new Color(0, 220, 255, 60);
+    for (let i = 1; i <= num; i++) {
+        g.translate(px, py);
+        g.setColor(fundo);
+        g.fill(forma);
+        g.setColor(linha);
         g.draw(forma);
-        const r = c[0] / 2 + 3.5 * escala;
-        g.fill(new Ellipse2D(x0 - r, y0 - r, 2 * r, 2 * r));
-    });
+    }
 }
 
-const pintorSeta = new (Java.extend(MapViewPaintable))({
+const pintorPrevia = new (Java.extend(MapViewPaintable))({
     paint: function (g0, mv, _limites) {
         if (isCleanedUp) return;
         const g = g0.create();
-        try { desenharSeta(g, mv); } catch (e) {} finally { g.dispose(); }
+        try { desenharPrevia(g, mv); } catch (e) {} finally { g.dispose(); }
     }
 });
 
@@ -332,9 +322,10 @@ function copyPolygons() {
     spinner.setMaximumSize(new Dimension(80, 35));
     spinner.setAlignmentX(Component.CENTER_ALIGNMENT);
 
-    // Direção: mostrada pela seta no mapa
-    const lblDirecao = new JLabel("<html><center>A seta no mapa mostra a direção:<br>do 1º para o 2º selecionado.</center></html>");
+    // Direção: mostrada pela prévia no mapa
+    const lblDirecao = new JLabel("<html><center>Prévia das cópias no mapa:<br>do 1º para o 2º selecionado.</center></html>");
     lblDirecao.setAlignmentX(Component.CENTER_ALIGNMENT);
+    lblDirecao.setHorizontalAlignment(0); // SwingConstants.CENTER
 
     panel.add(lbl);
     panel.add(Box.createVerticalStrut(5));
@@ -373,7 +364,7 @@ function copyPolygons() {
         executarCopia();
     });
 
-    // A seta vai até a última cópia
+    // A prévia acompanha a quantidade
     spinner.addChangeListener(function (_e) {
         if (mapView !== null) mapView.repaint();
     });
@@ -419,12 +410,12 @@ function copyPolygons() {
     }));
 
     dialog.pack();
-    dialog.setSize(new Dimension(275, dialog.getPreferredSize().height));
+    dialog.setSize(new Dimension(Math.max(275, dialog.getPreferredSize().width + 10), dialog.getPreferredSize().height));
     dialog.setResizable(false);
     dialog.setLocationRelativeTo(MainApplication.getMainFrame());
 
     mapView = MainApplication.getMap().mapView;
-    mapView.addTemporaryLayer(pintorSeta);
+    mapView.addTemporaryLayer(pintorPrevia);
     mapView.repaint();
 
     dialog.setVisible(true);

@@ -463,8 +463,8 @@ function main() {
     const typePanel = new JPanel();
     typePanel.setBorder(BorderFactory.createTitledBorder("Tipo de Alinhamento"));
     const typeGroup = new ButtonGroup();
-    const radioNos  = new JRadioButton("Alinhar Nós", false);
-    const radioRets = new JRadioButton("Alinhar Polígonos", true);
+    const radioNos  = new JRadioButton("Nós", false);
+    const radioRets = new JRadioButton("Polígonos", true);
     [radioNos, radioRets].forEach(r => { typeGroup.add(r); typePanel.add(r); });
 
     const modePanel = new JPanel();
@@ -482,14 +482,22 @@ function main() {
     radioMapa.setToolTipText("Com o grupo já selecionado, clique só nas duas pontas da fila");
     [radioAuto, radioMapa].forEach(r => { endsGroup.add(r); endsPanel.add(r); });
 
-    const estado = new JLabel(" ", SwingConstants.CENTER);
+    // Linha de instrução: só a altura do texto, com largura para a frase mais longa
+    const INSTRUCOES = [
+        "Clique na 1ª ponta da fila.",
+        "Agora clique na 2ª ponta.",
+        "Pontas marcadas. Clique em Aceitar."
+    ];
+    const estado = new JLabel(INSTRUCOES[2], SwingConstants.CENTER);
+    estado.setPreferredSize(new Dimension(estado.getPreferredSize().width + 16, estado.getPreferredSize().height));
+    estado.setText(" ");
 
     mainPanel.add(typePanel);
     mainPanel.add(modePanel);
     mainPanel.add(endsPanel);
-    mainPanel.add(estado);
 
     const buttonPanel = new JPanel();
+    const southPanel = new JPanel(new BorderLayout());
     const okBtn     = new JButton("Aceitar",  ImageProvider.get("ok", ImageSizes.SMALLICON));
     const cancelBtn = new JButton("Cancelar", ImageProvider.get("cancel", ImageSizes.SMALLICON));
     [okBtn, cancelBtn].forEach(b => b.setPreferredSize(new Dimension(b.getPreferredSize().width, 30)));
@@ -497,18 +505,16 @@ function main() {
     buttonPanel.add(cancelBtn);
 
     dialog.add(mainPanel, BorderLayout.CENTER);
-    dialog.add(buttonPanel, BorderLayout.SOUTH);
+    southPanel.add(estado, BorderLayout.NORTH);
+    southPanel.add(buttonPanel, BorderLayout.CENTER);
+    dialog.add(southPanel, BorderLayout.SOUTH);
 
     // --- Indicar as pontas no mapa ---
 
     const vivo = p => !p.isDeleted() && p.getDataSet() !== null;
 
     function atualizar() {
-        estado.setText(!grupo ? " " : [
-            "Clique na 1ª ponta da fila.",
-            "Agora clique na 2ª ponta.",
-            "Pontas marcadas. Clique em Aceitar."
-        ][pontas.length]);
+        estado.setText(grupo ? INSTRUCOES[pontas.length] : " ");
         mapView.repaint();
     }
 
@@ -702,9 +708,7 @@ function main() {
 
     dialog.pack();
     dialog.setResizable(false);
-    // No canto do mapa, para não cobrir as casas
-    const canto = mapView.getLocationOnScreen();
-    dialog.setLocation(canto.x + 60, canto.y + 20);
+    dialog.setLocationRelativeTo(parent);
     dialog.setVisible(true);
 }
 

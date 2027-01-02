@@ -6,6 +6,7 @@ const MoveCommand = Java.type("org.openstreetmap.josm.command.MoveCommand");
 const SequenceCommand = Java.type("org.openstreetmap.josm.command.SequenceCommand");
 const UndoRedoHandler = Java.type("org.openstreetmap.josm.data.UndoRedoHandler");
 const Way = Java.type("org.openstreetmap.josm.data.osm.Way");
+const Node = Java.type("org.openstreetmap.josm.data.osm.Node");
 const EastNorth = Java.type("org.openstreetmap.josm.data.coor.EastNorth");
 const ProjectionRegistry = Java.type("org.openstreetmap.josm.data.projection.ProjectionRegistry");
 
@@ -23,6 +24,20 @@ const Dimension = Java.type("java.awt.Dimension");
 const WindowConstants = Java.type("javax.swing.WindowConstants");
 const ImageProvider = Java.type("org.openstreetmap.josm.tools.ImageProvider");
 const ImageSizes = Java.type("org.openstreetmap.josm.tools.ImageProvider$ImageSizes");
+
+const JLabel = Java.type("javax.swing.JLabel");
+const SwingConstants = Java.type("javax.swing.SwingConstants");
+const WindowAdapter = Java.extend(Java.type("java.awt.event.WindowAdapter"));
+const Color = Java.type("java.awt.Color");
+const BasicStroke = Java.type("java.awt.BasicStroke");
+const Font = Java.type("java.awt.Font");
+const Line2D = Java.type("java.awt.geom.Line2D");
+const Path2D = Java.type("java.awt.geom.Path2D$Double");
+const Ellipse2D = Java.type("java.awt.geom.Ellipse2D$Double");
+const RenderingHints = Java.type("java.awt.RenderingHints");
+const MapViewPaintable = Java.extend(Java.type("org.openstreetmap.josm.gui.layer.MapViewPaintable"));
+const MouseAdapter = Java.extend(Java.type("java.awt.event.MouseAdapter"));
+const LayerListener = Java.extend(Java.type("org.openstreetmap.josm.gui.layer.MainLayerManager$ActiveLayerChangeListener"));
 
 // Quanto a fila pode estar fora da direção das paredes (8 graus)
 const TOLERANCIA_PAREDE = 8 * Math.PI / 180;
@@ -268,14 +283,22 @@ function distribuir(items, pontas) {
     return { comandos, movidos };
 }
 
-// Pontas indicadas pela ordem da seleção: itens com o primeiro e o último selecionado.
-// Devolve undefined no modo automático e null quando os dois estão no mesmo item.
-function pontasDaSelecao(items, selecionados, usarSelecao, doItem) {
-    if (!usarSelecao) return undefined;
-    const achar = p => items.find(i => doItem(i).some(x => x.equals(p)));
-    const a = achar(selecionados[0]), b = achar(selecionados[selecionados.length - 1]);
-    if (a === b) {
-        avisar("O primeiro e o último selecionados estão no mesmo polígono, bloco ou par. Selecione de novo, começando por uma ponta e terminando na outra.", "warning");
+// O item é (ou contém) o polígono ou nó clicado no mapa?
+function contem(item, p, exato) {
+    if (item.ways.some(w => w.equals(p)) || item.nodes.some(n => n.equals(p))) return true;
+    if (exato) return false;
+    return p instanceof Way
+        ? item.nodes.some(n => p.containsNode(n))
+        : item.ways.some(w => w.containsNode(p));
+}
+
+// Itens das duas pontas clicadas no mapa. Devolve undefined no modo automático
+// e null quando os dois cliques caíram no mesmo item.
+function acharIndicadas(items, pontas) {
+    if (!pontas) return undefined;
+    const [a, b] = pontas.map(p => items.find(i => contem(i, p, true)) || items.find(i => contem(i, p, false)));
+    if (!a || !b || a === b) {
+        avisar("As duas pontas precisam ser de polígonos, blocos ou pares diferentes do grupo. Indique de novo.", "warning");
         return null;
     }
     return [a, b];
@@ -332,7 +355,7 @@ function criarGrupoDeNos(nodes, ways) {
 
 // --- Alinhar Nós ---
 
-function alinharNos(dataset, modoPares, usarSelecao) {
+function alinharNos(dataset, modoPares, indicadas) {
     const selectedNodes = [];
     const it = dataset.getSelectedNodes().iterator();
     while (it.hasNext()) selectedNodes.push(it.next());
@@ -350,7 +373,7 @@ function alinharNos(dataset, modoPares, usarSelecao) {
         return;
     }
 
-    const pontas = pontasDaSelecao(grupos, selectedNodes, usarSelecao, g => g.nodes);
+    const pontas = acharIndicadas(grupos, indicadas);
     if (pontas === null) return;
     const { comandos } = distribuir(grupos, pontas);
     if (comandos.isEmpty()) {
@@ -364,7 +387,7 @@ function alinharNos(dataset, modoPares, usarSelecao) {
 
 // --- Alinhar Polígonos ---
 
-function alinharPoligonos(dataset, modoPares, usarSelecao) {
+function alinharPoligonos(dataset, modoPares, indicadas) {
     const ways = [];
     const it = dataset.getSelectedWays().iterator();
     while (it.hasNext()) ways.push(it.next());
@@ -393,7 +416,7 @@ function alinharPoligonos(dataset, modoPares, usarSelecao) {
         return;
     }
 
-    const pontas = pontasDaSelecao(itens, ways, usarSelecao, i => i.ways);
+    const pontas = acharIndicadas(itens, indicadas);
     if (pontas === null) return;
     const { comandos, movidos } = distribuir(itens, pontas);
     if (comandos.isEmpty()) {
@@ -413,15 +436,26 @@ function alinharPoligonos(dataset, modoPares, usarSelecao) {
 // --- Interface ---
 
 function main() {
-    const dataset = MainApplication.getLayerManager().getEditDataSet();
-    if (!dataset) {
-        new Notification("Nenhuma camada ativa.").setIcon(UIManager.getIcon("OptionPane.errorIcon")).show();
+    // Fecha a janela de uma execução anterior deste mesmo script
+    if (globalThis.alinharCleanup) {
+        try { globalThis.alinharCleanup(); } catch(e) {}
+    }
+
+    if (!MainApplication.getLayerManager().getEditDataSet()) {
+        avisar("Nenhuma camada ativa.", "error");
         return;
     }
 
+    // Grupo guardado enquanto as pontas são clicadas: { dataset, selecao, ways, nodes }
+    let grupo = null;
+    let pontas = [];
+    let encerrado = false;
+
     const parent = MainApplication.getMainFrame();
-    const dialog = new JDialog(parent, "Configurações de Alinhamento", true);
-    dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+    const mapView = MainApplication.getMap().mapView;
+    // Janela não modal: o mapa continua livre para indicar as pontas
+    const dialog = new JDialog(parent, "Configurações de Alinhamento", false);
+    dialog.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
     dialog.setLayout(new BorderLayout());
 
     const mainPanel = new JPanel(new GridLayout(0, 1));
@@ -440,17 +474,20 @@ function main() {
     const radioPares      = new JRadioButton("Pares", false);
     [radioIndividual, radioPares].forEach(r => { modeGroup.add(r); modePanel.add(r); });
 
-    mainPanel.add(typePanel);
-    mainPanel.add(modePanel);
-
     const endsPanel = new JPanel();
     endsPanel.setBorder(BorderFactory.createTitledBorder("Pontas da fila (ficam paradas)"));
-    const endsGroup    = new ButtonGroup();
-    const radioAuto    = new JRadioButton("Automático", true);
-    const radioSelecao = new JRadioButton("1º e último selecionados", false);
-    radioSelecao.setToolTipText("Selecione com Ctrl+clique, começando por uma ponta e terminando na outra");
-    [radioAuto, radioSelecao].forEach(r => { endsGroup.add(r); endsPanel.add(r); });
+    const endsGroup = new ButtonGroup();
+    const radioAuto = new JRadioButton("Automático", true);
+    const radioMapa = new JRadioButton("Indicar no mapa", false);
+    radioMapa.setToolTipText("Com o grupo já selecionado, clique só nas duas pontas da fila");
+    [radioAuto, radioMapa].forEach(r => { endsGroup.add(r); endsPanel.add(r); });
+
+    const estado = new JLabel(" ", SwingConstants.CENTER);
+
+    mainPanel.add(typePanel);
+    mainPanel.add(modePanel);
     mainPanel.add(endsPanel);
+    mainPanel.add(estado);
 
     const buttonPanel = new JPanel();
     const okBtn     = new JButton("Aceitar",  ImageProvider.get("ok", ImageSizes.SMALLICON));
@@ -462,23 +499,212 @@ function main() {
     dialog.add(mainPanel, BorderLayout.CENTER);
     dialog.add(buttonPanel, BorderLayout.SOUTH);
 
-    okBtn.addActionListener(function(e) {
-        const modoPares = radioPares.isSelected();
-        if (radioNos.isSelected()) {
-            alinharNos(dataset, modoPares, radioSelecao.isSelected());
-        } else {
-            alinharPoligonos(dataset, modoPares, radioSelecao.isSelected());
-        }
-        dialog.dispose();
-    });
+    // --- Indicar as pontas no mapa ---
 
-    cancelBtn.addActionListener(function(e) {
-        new Notification("Operação cancelada.").setIcon(UIManager.getIcon("OptionPane.warningIcon")).show();
-        dialog.dispose();
+    const vivo = p => !p.isDeleted() && p.getDataSet() !== null;
+
+    function atualizar() {
+        estado.setText(!grupo ? " " : [
+            "Clique na 1ª ponta da fila.",
+            "Agora clique na 2ª ponta.",
+            "Pontas marcadas. Clique em Aceitar."
+        ][pontas.length]);
+        mapView.repaint();
+    }
+
+    function restaurarSelecao() {
+        if (!grupo) return;
+        const lista = new ArrayList();
+        grupo.selecao.filter(vivo).forEach(p => lista.add(p));
+        grupo.dataset.setSelected(lista);
+    }
+
+    function comecarIndicacao() {
+        if (grupo) return;
+        const ds = MainApplication.getLayerManager().getEditDataSet();
+        const selecao = ds ? Array.from(ds.getSelected()) : [];
+        if (selecao.length < 3) {
+            avisar("Selecione primeiro o grupo inteiro e depois escolha \"Indicar no mapa\".", "information");
+            radioAuto.setSelected(true);
+            return;
+        }
+        grupo = {
+            dataset: ds, selecao,
+            ways: selecao.filter(p => p instanceof Way),
+            nodes: selecao.filter(p => p instanceof Node)
+        };
+        pontas = [];
+        MainApplication.getMap().selectSelectTool(false);
+        ds.clearSelection(); // o grupo continua contornado no mapa
+        atualizar();
+    }
+
+    function pararIndicacao(restaurar) {
+        if (!grupo) return;
+        if (restaurar) restaurarSelecao();
+        grupo = null;
+        pontas = [];
+        atualizar();
+    }
+
+    // Polígono ou nó do grupo no ponto clicado: vale em qualquer parte do polígono
+    // (o menor, se houver um dentro do outro) ou a até 12 pixels do nó ou da linha
+    function itemEm(x, y) {
+        let melhor = null, menor = Infinity;
+        grupo.ways.filter(vivo).forEach(w => {
+            const forma = formaNaTela(w, mapView);
+            if (!w.isClosed() || !forma.contains(x, y)) return;
+            const b = forma.getBounds2D(), area = b.getWidth() * b.getHeight();
+            if (area < menor) { menor = area; melhor = w; }
+        });
+        if (melhor) return melhor;
+        menor = 12;
+        grupo.ways.filter(vivo).forEach(w => {
+            const pts = Array.from(w.getNodes()).map(n => mapView.getPoint2D(n));
+            for (let i = 0; i + 1 < pts.length; i++) {
+                const d = Line2D.ptSegDist(pts[i].getX(), pts[i].getY(), pts[i + 1].getX(), pts[i + 1].getY(), x, y);
+                if (d < menor) { menor = d; melhor = w; }
+            }
+        });
+        grupo.nodes.filter(vivo).forEach(n => {
+            const d = mapView.getPoint2D(n).distance(x, y);
+            if (d < menor) { menor = d; melhor = n; }
+        });
+        if (melhor || !grupo.nodes.length) return melhor;
+        // Grupo de nós: também vale clicar dentro do polígono a que eles pertencem
+        menor = Infinity;
+        grupo.nodes.filter(vivo).forEach(n => {
+            const w = encontrarPoligonoPai(n);
+            if (!w) return;
+            const forma = formaNaTela(w, mapView);
+            if (!forma.contains(x, y)) return;
+            const b = forma.getBounds2D(), area = b.getWidth() * b.getHeight();
+            if (area < menor) { menor = area; melhor = w; }
+        });
+        return melhor;
+    }
+
+    function formaNaTela(way, mv) {
+        const forma = new Path2D();
+        Array.from(way.getNodes()).forEach((n, i) => {
+            const q = mv.getPoint2D(n);
+            if (i === 0) forma.moveTo(q.getX(), q.getY()); else forma.lineTo(q.getX(), q.getY());
+        });
+        return forma;
+    }
+
+    let apertou = null;
+
+    function aoApertar(e) {
+        apertou = !encerrado && grupo && e.getButton() === 1 ? [e.getX(), e.getY()] : null;
+    }
+
+    function aoSoltar(e) {
+        if (encerrado || !grupo || !apertou || e.getButton() !== 1) return;
+        const arrastou = Math.hypot(e.getX() - apertou[0], e.getY() - apertou[1]) > 5;
+        apertou = null;
+        if (arrastou || MainApplication.getLayerManager().getEditDataSet() !== grupo.dataset) return;
+        const p = itemEm(e.getX(), e.getY());
+        if (!p || e.getClickCount() > 1) return;
+        if (pontas.some(q => q.equals(p))) pontas = pontas.filter(q => !q.equals(p)); // clicar de novo desmarca
+        else pontas = pontas.slice(0, 1).concat([p]); // com as duas marcadas, troca a segunda
+        atualizar();
+    }
+
+    function desenhar(g, mv) {
+        if (encerrado || !grupo || MainApplication.getLayerManager().getEditDataSet() !== grupo.dataset) return;
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        const contorno = (p, cor, largura) => {
+            g.setColor(cor);
+            g.setStroke(new BasicStroke(largura));
+            if (p instanceof Way) {
+                g.draw(formaNaTela(p, mv));
+            } else {
+                const q = mv.getPoint2D(p);
+                g.draw(new Ellipse2D(q.getX() - 6, q.getY() - 6, 12, 12));
+            }
+        };
+        grupo.selecao.filter(vivo).forEach(p => contorno(p, new Color(0, 110, 255), 2));
+        g.setFont(new Font("SansSerif", Font.BOLD, 14));
+        pontas.forEach((p, i) => {
+            if (!vivo(p)) return;
+            const cor = new Color(217, 45, 32);
+            contorno(p, cor, 4);
+            const c = mv.getPoint2D(p instanceof Way ? centroDasWays([p]) : p.getEastNorth());
+            g.fill(new Ellipse2D(c.getX() - 11, c.getY() - 11, 22, 22));
+            g.setColor(Color.WHITE);
+            g.drawString(String(i + 1), Math.round(c.getX()) - 4, Math.round(c.getY()) + 5);
+        });
+    }
+
+    const pintor = new MapViewPaintable({ paint: function(g, mv, bounds) { desenhar(g.create(), mv); } });
+    const ouveMouse = new MouseAdapter({
+        mousePressed: function(e) { aoApertar(e); },
+        mouseReleased: function(e) { aoSoltar(e); }
     });
+    const ouveCamada = new LayerListener({ activeOrEditLayerChanged: function(e) {
+        if (encerrado || !grupo || MainApplication.getLayerManager().getEditDataSet() === grupo.dataset) return;
+        pararIndicacao(true);
+        radioAuto.setSelected(true);
+    } });
+
+    function encerrar() {
+        if (encerrado) return;
+        encerrado = true;
+        try { restaurarSelecao(); } catch(e) {}
+        grupo = null;
+        try { mapView.removeMouseListener(ouveMouse); } catch(e) {}
+        try { MainApplication.getLayerManager().removeActiveLayerChangeListener(ouveCamada); } catch(e) {}
+        try { mapView.removeTemporaryLayer(pintor); mapView.repaint(); } catch(e) {}
+        // Sem os ouvintes antes do dispose: o "janela fechada" chega depois e, com o contexto
+        // do plugin já cancelado, derrubaria o JOSM
+        try { Array.from(dialog.getWindowListeners()).forEach(o => dialog.removeWindowListener(o)); } catch(e) {}
+        try { dialog.dispose(); } catch(e) {}
+        if (globalThis.alinharCleanup === encerrar) globalThis.alinharCleanup = null;
+    }
+
+    function aceitar() {
+        const dataset = grupo ? grupo.dataset : MainApplication.getLayerManager().getEditDataSet();
+        if (!dataset) {
+            avisar("Nenhuma camada ativa.", "error");
+            return;
+        }
+        let indicadas;
+        if (grupo) {
+            indicadas = pontas.filter(vivo);
+            if (indicadas.length < 2) {
+                avisar("Clique nas duas pontas da fila antes de aceitar.", "information");
+                return;
+            }
+        }
+        const modoPares = radioPares.isSelected();
+        const alinhar = radioNos.isSelected() ? alinharNos : alinharPoligonos;
+        encerrar(); // devolve a seleção do grupo
+        alinhar(dataset, modoPares, indicadas);
+    }
+
+    radioMapa.addActionListener(function(e) { comecarIndicacao(); });
+    radioAuto.addActionListener(function(e) { pararIndicacao(true); });
+    okBtn.addActionListener(function(e) { aceitar(); });
+    cancelBtn.addActionListener(function(e) {
+        encerrar();
+        avisar("Operação cancelada.", "warning");
+    });
+    dialog.addWindowListener(new WindowAdapter({ windowClosing: function(e) { encerrar(); } }));
+
+    mapView.addTemporaryLayer(pintor);
+    mapView.addMouseListener(ouveMouse);
+    MainApplication.getLayerManager().addActiveLayerChangeListener(ouveCamada);
+    globalThis.alinharCleanup = encerrar;
+    // "Reset context" do plugin: fecha a janela e solta os ouvintes antes de o contexto morrer
+    if (typeof __josmContextResetHooks__ !== "undefined") __josmContextResetHooks__.register(encerrar);
+    if (typeof josmContextResetHooks !== "undefined") josmContextResetHooks.register(encerrar);
 
     dialog.pack();
-    dialog.setLocationRelativeTo(parent);
+    dialog.setResizable(false);
+    // No canto do mapa, para não cobrir as casas
+    const canto = mapView.getLocationOnScreen();
+    dialog.setLocation(canto.x + 60, canto.y + 20);
     dialog.setVisible(true);
 }
 

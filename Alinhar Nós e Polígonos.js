@@ -708,7 +708,9 @@ function main() {
 
     dialog.pack();
     dialog.setResizable(false);
-    dialog.setLocationRelativeTo(parent);
+    // No canto superior direito do mapa, para não cobrir as casas
+    const canto = mapView.getLocationOnScreen();
+    dialog.setLocation(canto.x + Math.max(0, mapView.getWidth() - dialog.getWidth() - 20), canto.y + 20);
     dialog.setVisible(true);
 }
 

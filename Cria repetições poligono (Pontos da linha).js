@@ -158,9 +158,10 @@ function planejar(ds) {
     const angBase = base ? angulo(cantos[ini], cantos[fim]) : 0;
 
     const copias = [];
-    for (let i = 0; i < pontos.length - 1; i++) {
-        // Dois nós da linha no mesmo lugar não formam um trecho
-        if (distancia(pontos[i], pontos[i + 1]) === 0) continue;
+    // Nó: uma cópia em cada ponto da linha. Base: uma por trecho, a partir do início dele.
+    for (let i = 0; i < pontos.length - (base ? 1 : 0); i++) {
+        // Nós seguidos da linha no mesmo lugar contam como um só
+        if (i + 1 < pontos.length && distancia(pontos[i], pontos[i + 1]) === 0) continue;
         const copia = { em: pontos[i], ang: base ? angulo(pontos[i], pontos[i + 1]) - angBase : 0 };
         // Não empilha uma cópia sobre o próprio polígono, se ele já estiver em um dos pontos
         if (cantos.some(function (c) { return distancia(c, copia.em) < MESMO_LUGAR; }) &&
